@@ -1,0 +1,38 @@
+[
+  {
+    "id": "6B4A2E10-9C3D-4F7A-8E21-0D5F6A7B8C90",
+    "name": "DeepSeek",
+    "protocolType": "openAICompatible",
+    "baseURL": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "temperature": 0.7,
+    "topP": 1.0,
+    "maxTokens": 2048,
+    "timeout": 60,
+    "enabled": true
+  },
+  {
+    "id": "A1C3E5B7-2D4F-4A6C-8E90-1B3D5F7A9C20",
+    "name": "本地 llama-server",
+    "protocolType": "openAICompatible",
+    "baseURL": "http://localhost:8080/v1",
+    "model": "local-model",
+    "temperature": 0.8,
+    "topP": 0.95,
+    "maxTokens": 4096,
+    "timeout": 120,
+    "enabled": true
+  },
+  {
+    "id": "D2E4F6A8-3B5C-4D7E-9F10-2C4A6B8D0E30",
+    "name": "备用 Ollama",
+    "protocolType": "ollama",
+    "baseURL": "http://localhost:11434",
+    "model": "qwen3:1.7b",
+    "temperature": 0.7,
+    "topP": 1.0,
+    "maxTokens": 2048,
+    "timeout": 60,
+    "enabled": true
+  }
+]

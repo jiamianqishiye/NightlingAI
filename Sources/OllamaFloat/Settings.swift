@@ -16,6 +16,7 @@ final class Settings {
         static let modelSource = "ollamafloat.modelSource"
         static let hotKeyID = "ollamafloat.hotKeyID"
         static let localContextLength = "ollamafloat.localContextLength"
+        static let systemPrompt = "ollamafloat.systemPrompt"
     }
 
     /// 读取一个以字符串保存的坐标；没有记录返回 nil
@@ -138,5 +139,19 @@ final class Settings {
     var modelSource: ModelSource {
         get { ModelSource(stored: defaults.string(forKey: Key.modelSource)) }
         set { defaults.set(newValue.rawValue, forKey: Key.modelSource) }
+    }
+
+    /// 自定义系统提示词（可选）。留空则不额外注入。
+    /// 用于控制语气/风格，例如“自然、简洁，不要客服腔”。
+    var systemPrompt: String {
+        get { defaults.string(forKey: Key.systemPrompt) ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: Key.systemPrompt)
+            } else {
+                defaults.set(trimmed, forKey: Key.systemPrompt)
+            }
+        }
     }
 }

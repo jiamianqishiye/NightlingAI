@@ -52,6 +52,7 @@ struct ChatMessage: Codable, Identifiable, Sendable, Equatable {
     var imagePayloads: [ChatImagePayload]
 
     enum Role: String, Codable, Sendable {
+        case system
         case user
         case assistant
     }

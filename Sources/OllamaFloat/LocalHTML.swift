@@ -11,22 +11,25 @@ enum LocalHTML {
       /* 视觉 token：bg 三层级（跟随悬浮球暗紫玻璃）/ 主色亮紫 / 文字两级 */
       html, body { margin:0; padding:0; background:#181420; color:#e9e9ec;
                    font:13px/1.55 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; }
-      /* 右侧留出导航条空间，气泡不与圆点重叠 */
-      #messages { padding:12px 34px 20px 12px; }
-      .msg { display:flex; margin:0 0 12px; animation:pop .18s ease-out; }
+      /* 右侧留出导航条空间，内容不与圆点重叠 */
+      #messages { padding:14px 36px 16px 16px; }
+      .msg { display:flex; margin:0 0 18px; animation:pop .18s ease-out; }
       .msg.user { justify-content:flex-end; }
       .msg.assistant { justify-content:flex-start; }
-      .bubble { max-width:86%; padding:9px 12px; border-radius:14px; word-break:break-word;
+      .bubble { max-width:100%; padding:0; border-radius:0; word-break:break-word;
                 white-space:normal; position:relative; }
-      .msg.user .bubble { background:#8b5cf6; color:#fff; border-bottom-right-radius:4px; }
-      .msg.assistant .bubble { background:#2c2438; color:#e9e9ec; border-bottom-left-radius:4px;
-                               border:1px solid rgba(178,112,246,0.14); }
+      /* 用户消息：右侧紫色气泡；助手消息：左侧深色气泡（保留可见边框） */
+      .msg.user .bubble { background:#6c4bd3; color:#fff; padding:9px 13px;
+                          border-radius:16px; border-bottom-right-radius:5px; }
+      .msg.assistant .bubble { background:#241d30; color:#e9e9ec; padding:10px 13px;
+                               border:1px solid rgba(255,255,255,0.06);
+                               border-radius:16px; border-bottom-left-radius:5px; }
       .bubble a { color:#c4b5fd; }
-      pre { margin:8px 0 4px; background:#1d1826; border:1px solid rgba(178,112,246,0.12);
-            padding:9px 10px; border-radius:8px; overflow-x:auto; }
-      code.inline { background:#34284a; padding:1px 5px; border-radius:4px;
+      pre { margin:10px 0 6px; background:#15111f; border:1px solid rgba(255,255,255,0.07);
+            padding:10px 12px; border-radius:10px; overflow-x:auto; }
+      code.inline { background:rgba(178,112,246,0.16); padding:1px 5px; border-radius:5px;
                     font-family:Menlo, Consolas, monospace; font-size:12px; }
-      pre code { font-family:Menlo, Consolas, monospace; font-size:12px; line-height:1.5; }
+      pre code { font-family:Menlo, Consolas, monospace; font-size:12px; line-height:1.55; }
       /* Markdown 块级元素：标题 / 列表 / 引用 */
       .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 {
         margin:10px 0 4px; line-height:1.35; font-weight:600; }
@@ -39,13 +42,22 @@ enum LocalHTML {
       .bubble blockquote { margin:6px 0; padding:4px 10px;
         border-left:3px solid rgba(178,112,246,0.45); color:#b9b9c0;
         background:rgba(178,112,246,0.06); border-radius:0 6px 6px 0; }
-      #status { padding:2px 12px 8px; font-size:11px; color:#8d849e; min-height:16px; }
-      /* 「↺ 重试」按钮：出错/超时/停止后出现在状态栏右侧，点击重发最后一轮 */
-      #retryBtn { display:none; margin-left:10px; padding:1px 10px; font-size:11px;
-                  border-radius:6px; border:1px solid rgba(178,112,246,.45);
-                  background:rgba(160,92,240,.14); color:#c4b5fd; cursor:pointer; }
-      #retryBtn.show { display:inline-block; }
-      #retryBtn:hover { background:#a05cf0; color:#fff; }
+      /* Markdown 表格 */
+      .bubble table { border-collapse:collapse; margin:8px 0; font-size:12px; width:100%; max-width:100%; }
+      .bubble th, .bubble td { border:1px solid rgba(178,112,246,0.25); padding:5px 8px;
+        text-align:left; vertical-align:top; word-break:break-word; }
+      .bubble th { background:rgba(178,112,246,0.14); color:#efeaff; font-weight:600; }
+      .bubble tr:nth-child(even) td { background:rgba(255,255,255,0.02); }
+      /* 状态栏 = 每次对话结尾：状态文字在左，重试/重新生成/编辑按钮跟在后面 */
+      #statusbar { padding:0 16px 8px; min-height:20px; display:flex; align-items:center; gap:8px; }
+      #status { flex:1; font-size:11px; line-height:1.45; color:#8d849e; }
+      /* 动作按钮默认隐藏，由原生侧按需加 .show；放在对话末尾而不是输入卡片里 */
+      .actionBtn, #retryBtn { display:none; flex:0 0 auto; align-items:center; justify-content:center;
+        padding:2px 9px; font-size:11px; line-height:1.6; color:#b9a7e8;
+        background:rgba(178,112,246,.10); border:1px solid rgba(178,112,246,.22);
+        border-radius:10px; cursor:pointer; }
+      .actionBtn.show, #retryBtn.show { display:inline-flex; }
+      .actionBtn:hover, #retryBtn:hover { background:rgba(178,112,246,.20); color:#e9e0ff; }
       /* 气泡复制按钮：悬停该条消息时出现，复制原始 Markdown 文本 */
       .copyBtn { position:absolute; top:3px; right:5px; display:none; padding:0 8px;
                  font-size:11px; line-height:1.8; border-radius:6px;
@@ -53,10 +65,10 @@ enum LocalHTML {
                  color:#cfcfda; cursor:pointer; }
       .msg:hover .copyBtn { display:block; }
       .copyBtn:hover { background:#a05cf0; color:#fff; }
-      /* AI 消息纵向容器：思考过程在上、正文气泡在下 */
-      .msg-stack { display:flex; flex-direction:column; align-items:flex-start; max-width:86%; }
-      .msg.user .msg-stack { align-items:flex-end; }   /* 用户消息右对齐 */
-      .msg-stack .bubble { max-width:100%; }   /* 宽度由 stack 统一约束，避免双层 86% 变窄 */
+      /* AI 消息纵向容器：思考过程在上、正文在下；助手占满宽度，用户限宽右对齐 */
+      .msg-stack { display:flex; flex-direction:column; align-items:flex-start; max-width:100%; }
+      .msg.user .msg-stack { align-items:flex-end; max-width:86%; }   /* 用户消息右对齐 */
+      .msg-stack .bubble { max-width:100%; }   /* 宽度由 stack 统一约束 */
       /* 附件：图片缩略图 + 文件 chip，位于气泡上方 */
       .attach-box { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; max-width:100%; }
       .msg.user .attach-box { justify-content:flex-end; }
@@ -125,7 +137,7 @@ enum LocalHTML {
     </head>
     <body>
     <div id="messages"></div>
-    <div id="statusbar"><span id="status"></span><button id="retryBtn">↺ 重试</button></div>
+    <div id="statusbar"><span id="status"></span><button id="retryBtn" title="重试上一条提问">↺ 重试</button><button id="regenBtn" class="actionBtn" title="重新生成上一条回复">↻ 重新生成</button><button id="editBtn" class="actionBtn" title="把上一条提问放回输入框修改">✎ 编辑上一条</button></div>
     <div id="nav"><button id="navUp" class="navArrow hidden" title="向上查看更多">▲</button><div id="dots"><div id="dotsInner"></div></div><button id="navDown" class="navArrow hidden" title="向下查看更多">▼</button><button id="toBottom" title="跳到最新消息">↓</button></div>
     <div id="navtip"></div>
     <script>
@@ -169,8 +181,21 @@ enum LocalHTML {
       return t;
     }
 
-    // 轻量 Markdown：代码块 / 标题 / 有序无序列表 / 引用块 / 行内格式 / 段落
+    // 轻量 Markdown：代码块 / 标题 / 表格 / 有序无序列表 / 引用块 / 行内格式 / 段落
     // 逐行解析，连续同类行归组（列表项合并进一个 ul/ol，引用行合并进一个 blockquote）
+    function isTableSep(line) {
+      return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(line.trim());
+    }
+    function splitTableRow(line) {
+      var t = line.trim();
+      if (t.charAt(0) === '|') t = t.slice(1);
+      if (t.slice(-1) === '|') t = t.slice(0, -1);
+      return t.split('|').map(function(c) { return c.trim(); });
+    }
+    function isTableRow(line) {
+      var t = line.trim();
+      return t.indexOf('|') >= 0 && /^\|?.+\|.+\|?$/.test(t);
+    }
     function renderMarkdown(s) {
       var blocks = [];
       var h = escapeHtml(stripThink(s));
@@ -190,6 +215,27 @@ enum LocalHTML {
       for (var i = 0; i < lines.length; i++) {
         var line = lines[i];
         if (/^\s*$/.test(line)) { closeAll(); out.push('<br>'); continue; }
+        // 表格：表头行 + 分隔行（| --- | --- |）
+        if (isTableRow(line) && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+          closeAll();
+          var headers = splitTableRow(line);
+          i += 2; // 跳过表头与分隔行
+          out.push('<table><thead><tr>');
+          for (var hi = 0; hi < headers.length; hi++) out.push('<th>' + renderInline(headers[hi]) + '</th>');
+          out.push('</tr></thead><tbody>');
+          while (i < lines.length && isTableRow(lines[i]) && !isTableSep(lines[i])) {
+            var cells = splitTableRow(lines[i]);
+            out.push('<tr>');
+            for (var ci = 0; ci < headers.length; ci++) {
+              out.push('<td>' + renderInline(cells[ci] || '') + '</td>');
+            }
+            out.push('</tr>');
+            i++;
+          }
+          out.push('</tbody></table>');
+          i--; // for 循环自身还会 +1
+          continue;
+        }
         // 标题：# ~ ######
         var hm = line.match(/^(#{1,6})\s+(.*)$/);
         if (hm) { closeAll(); var lv = hm[1].length;
@@ -272,6 +318,7 @@ enum LocalHTML {
             // 用气泡的原始 Markdown，避免把「复制」按钮文字也算进提示
             var b = msgs[idx].querySelector('.bubble');
             d.setAttribute('data-raw', (b && b.dataset.raw) || '');
+            d.title = '跳到第 ' + (idx + 1) + ' 条提问';
             d.addEventListener('click', function() { jumpTo(idx); });
             d.addEventListener('mouseenter', function() { showNavTip(d); });
             d.addEventListener('mouseleave', hideNavTip);
@@ -381,6 +428,7 @@ enum LocalHTML {
       typeQueue = [];
       inlineThinking = false; pendingTag = '';
       stableLen = 0; lastPaintAt = 0; blocksEl = null; liveEl = null; paintedAny = false; thinkingEl = null;
+      showRetry(false); showRegen(false); showEdit(false);
       currentBubble = addMessage('assistant', '', true);
       currentBubble.classList.add('cursor');
     }
@@ -642,10 +690,22 @@ enum LocalHTML {
     // 「↺ 重试」：出错/超时/停止后由原生侧调 showRetry(true) 显示；
     // 点击经由 webkit 消息桥回到原生重发最后一轮
     var retryBtn = document.getElementById('retryBtn');
+    var regenBtn = document.getElementById('regenBtn');
+    var editBtn = document.getElementById('editBtn');
     function showRetry(v) { retryBtn.classList.toggle('show', !!v); }
+    function showRegen(v) { regenBtn.classList.toggle('show', !!v); }
+    function showEdit(v) { editBtn.classList.toggle('show', !!v); }
     retryBtn.addEventListener('click', function() {
       window.webkit && window.webkit.messageHandlers &&
         window.webkit.messageHandlers.retry && window.webkit.messageHandlers.retry.postMessage(1);
+    });
+    regenBtn.addEventListener('click', function() {
+      window.webkit && window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.regenerate && window.webkit.messageHandlers.regenerate.postMessage(1);
+    });
+    editBtn.addEventListener('click', function() {
+      window.webkit && window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.editLast && window.webkit.messageHandlers.editLast.postMessage(1);
     });
 
     // 气泡复制：悬停出现「复制」，把原始 Markdown 文本写入剪贴板
@@ -654,6 +714,7 @@ enum LocalHTML {
       var btn = document.createElement('button');
       btn.className = 'copyBtn';
       btn.textContent = '复制';
+      btn.title = '复制这条消息的原始 Markdown 文本';
       btn.addEventListener('click', function(e) {
         e.stopPropagation();
         var text = bubble.dataset.raw || '';
@@ -683,6 +744,7 @@ enum LocalHTML {
       currentBubble = null; currentRaw = ''; typeQueue = []; pumping = false;
       inlineThinking = false; pendingTag = '';
       setStatus('');
+      showRetry(false); showRegen(false); showEdit(false);
       syncNav();
     }
 

@@ -51,6 +51,7 @@ private final class HistoryRowCell: NSTableCellView {
 
         deleteButton.isBordered = false
         deleteButton.focusRingType = .none
+        deleteButton.toolTip = "删除该会话（不可恢复）"
         deleteButton.target = self
         deleteButton.action = #selector(deleteTapped)
         deleteButton.attributedTitle = NSAttributedString(

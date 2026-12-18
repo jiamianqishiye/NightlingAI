@@ -43,7 +43,7 @@ function grab(name) {
   throw new Error('函数未闭合：' + name);
 }
 
-const pure = ['escapeHtml', 'stripThink', 'renderInline', 'renderMarkdown', 'stableCut']
+const pure = ['escapeHtml', 'stripThink', 'renderInline', 'isTableSep', 'splitTableRow', 'isTableRow', 'renderMarkdown', 'stableCut']
   .map(grab)
   .join('\n');
 
@@ -81,7 +81,10 @@ const samples = ${JSON.stringify([
   '一段 **粗体** 和 `code`\n\n下一段 [链接](https://example.com)',
   '\n\n开头前有空行\n\n\n中间多个空行\n\n结尾',
   'a\n\n\n\nb',
-  '说明\n```js\nvar a=1;\n\nvar b=2;\n```\n后文\n\n```\n第二块\n```\n\n结束'
+  '说明\n```js\nvar a=1;\n\nvar b=2;\n```\n后文\n\n```\n第二块\n```\n\n结束',
+  '| 名称 | 值 |\n| --- | --- |\n| A | 1 |\n| B | 2 |\n\n后文',
+  '前文\n\n| 项目 | 说明 | 备注 |\n| :--- | :---: | ---: |\n| foo | **粗体** | `x` |\n| bar | 第二行 | 2 |',
+  '| only | header |\nno separator line'
 ])};
 let bad = 0;
 samples.forEach(function(s, idx) {

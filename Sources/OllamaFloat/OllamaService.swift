@@ -93,10 +93,11 @@ final class OllamaService: ChatServing, @unchecked Sendable {
     private func capabilities(baseURL: String,
                               model: String,
                               timeout: TimeInterval,
-                              apiKey: String?) async -> Set<String>? {
+                              apiKey: String?,
+                              force: Bool = false) async -> Set<String>? {
         let root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let cacheKey = root + "|" + model
-        if let cached = cachedCapabilities(for: cacheKey) { return cached }
+        if !force, let cached = cachedCapabilities(for: cacheKey) { return cached }
 
         guard let url = URL(string: root + "/api/show") else { return nil }
         var request = URLRequest(url: url)
@@ -138,6 +139,17 @@ final class OllamaService: ChatServing, @unchecked Sendable {
                         apiKey: String? = nil) async -> Bool? {
         await capabilities(baseURL: baseURL, model: model,
                            timeout: timeout, apiKey: apiKey)?.contains("vision")
+    }
+
+    /// 查询模型完整能力集合（供统一能力探测使用）。
+    /// 返回 nil 表示查询失败或旧版 Ollama 没有 capabilities 字段
+    func modelCapabilities(baseURL: String,
+                           model: String,
+                           timeout: TimeInterval,
+                           apiKey: String? = nil,
+                           force: Bool = false) async -> Set<String>? {
+        await capabilities(baseURL: baseURL, model: model,
+                           timeout: timeout, apiKey: apiKey, force: force)
     }
 
     func streamChat(

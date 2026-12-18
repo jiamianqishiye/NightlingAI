@@ -296,6 +296,21 @@ final class ModelServiceRouter {
         )
     }
 
+    /// 设置窗口探测子模型能力用：按短超时拉取单个配置的模型列表。
+    /// 失败返回 nil（不阻塞设置窗口，调用方回落到配置里的默认模型）。
+    func modelList(for config: ProviderConfig, apiKey: String?) async -> [String]? {
+        do {
+            let list = try await service(for: config.protocolType).listModels(
+                baseURL: config.normalizedBaseURL,
+                apiKey: apiKey,
+                timeout: min(config.timeout, listTimeout)
+            )
+            return list
+        } catch {
+            return nil
+        }
+    }
+
     private func service(for type: ProviderProtocol) -> ChatServing {
         switch type {
         case .ollama: return ollama

@@ -51,6 +51,9 @@ struct PendingAttachment {
 final class InputTextView: NSTextView {
     var onSend: (() -> Void)?
     var onEscape: (() -> Void)?
+    /// 上/下方向键在“合适时机”触发（返回 true 表示已接管）
+    var onArrowUp: (() -> Bool)?
+    var onArrowDown: (() -> Bool)?
     /// 粘贴/拖入附件时回调（由 Controller 落盘并刷新附件条）
     var onAttachments: (([PendingAttachment]) -> Void)?
     /// 附件被拒绝/限制时的提示（由 Controller 显示到状态栏）
@@ -80,7 +83,32 @@ final class InputTextView: NSTextView {
             onEscape?()
             return
         }
+        if event.keyCode == 126 {            // Up
+            if onArrowUp?() == true { return }
+        }
+        if event.keyCode == 125 {            // Down
+            if onArrowDown?() == true { return }
+        }
         super.keyDown(with: event)
+    }
+
+    /// 右键菜单用中文精简版：只保留撤销/重做/剪切/复制/粘贴/全选，
+    /// 不再弹出系统默认的英文拼写、语法、语音、自动填充等文本菜单
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: String, _ key: String = "") {
+            menu.addItem(NSMenuItem(title: title,
+                                    action: NSSelectorFromString(action),
+                                    keyEquivalent: key))
+        }
+        add("撤销", "undo:", "z")
+        add("重做", "redo:", "Z")
+        menu.addItem(.separator())
+        add("剪切", "cut:", "x")
+        add("复制", "copy:", "c")
+        add("粘贴", "paste:", "v")
+        add("全选", "selectAll:", "a")
+        return menu
     }
 
     override func paste(_ sender: Any?) {
@@ -386,7 +414,7 @@ private final class AttachmentChipView: NSView {
         remove.frame = NSRect(x: 136, y: 7, width: 14, height: 14)
         remove.bezelStyle = .inline
         remove.font = .systemFont(ofSize: 9)
-        remove.toolTip = "移除"
+        remove.toolTip = "移除此附件（只影响待发送消息）"
         addSubview(remove)
     }
 
@@ -450,6 +478,41 @@ private final class GhostButton: NSButton {
     }
 }
 
+/// 快捷动作胶囊：圆角浅底，悬停轻微提亮
+private final class PillButton: NSButton {
+    private var trackingArea: NSTrackingArea?
+    private let normalBg = NSColor.white.withAlphaComponent(0.055).cgColor
+    private let hoverBg = NSColor.white.withAlphaComponent(0.13).cgColor
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.backgroundColor = normalBg
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        focusRingType = .none
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if trackingArea == nil {
+            let area = NSTrackingArea(rect: bounds,
+                                      options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                      owner: self)
+            addTrackingArea(area)
+            trackingArea = area
+        }
+    }
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = hoverBg
+    }
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = normalBg
+    }
+}
+
 /// 流式文本累加容器，避免在并发闭包里直接捕获 var
 private final class TextBox {
     var value = ""
@@ -474,6 +537,9 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
     private let webView: WKWebView
     private let inputView: InputTextView
     private let modelPopup: NSPopUpButton
+    /// 输入框历史草稿：用于 ↑/↓ 在历史提问与当前草稿之间切换
+    private var inputDraft: String = ""
+    private var inputHistoryIndex: Int? = nil
     private let sendButton: NSButton
 
     /// 所有会话（按更新时间倒序）与当前打开的会话
@@ -515,14 +581,25 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
     private var builtinVisionSupported = false
     /// 探测对应的模型名，切换模型后旧结果立即失效
     private var builtinVisionModel: String?
+    /// 自定义模型后台能力探测任务；切换模型时取消上一轮，避免旧结果覆盖新模型
+    private var customCapabilityTask: Task<Void, Never>?
+    /// 正在探测的自定义模型缓存键（协议|地址|模型）
+    private var customCapabilityKey: String?
     /// 📎 选择按钮与附件条容器（附件条放在横向滚动视图里，多附件不会挤出窗口）
     private let attachButton = GhostButton(title: "📎", target: nil, action: nil)
     private let attachmentBar = NSStackView()
     private let attachmentScroll = NSScrollView()
-    /// 输入区高度：能力开启（或已有附件）时加高到 132，关闭时保持旧版 100
-    private let inputHeight: CGFloat = 132
+    /// 底部输入区总高度：基础 150（卡片 134），带附件时 184（卡片 168）
+    private let composerBaseHeight: CGFloat = 150
+    private let composerExpandedHeight: CGFloat = 184
     private var inputArea: NSView?
     private var inputScroll: NSScrollView?
+    /// 输入卡片（圆角容器）：快捷动作、附件、输入框、工具行都收在里面
+    private let composerCard = NSView()
+    /// 卡片顶部的快捷动作条（点击插入 /总结、/翻译 等命令）
+    private let quickActionBar = NSView()
+    /// 会话动作按钮（重试 / 重新生成 / 编辑上一条）放在网页消息区末尾的状态栏，
+    /// 由 LocalHTML 里的 retryBtn / regenBtn / editBtn 承接，点击经 WKWebView 桥回到原生逻辑
 
     var isVisible: Bool { window.isVisible }
 
@@ -538,11 +615,16 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         configureWindow()
         setupHistoryUI()
         updateAttachmentUI()
-        refreshBuiltinVisionCapability()
+        refreshModelCapabilities()
         // 模型配置变更后刷新下拉框与状态
         NotificationCenter.default.addObserver(
             self, selector: #selector(providerChanged),
             name: .ollamaFloatProviderChanged, object: nil
+        )
+        // 能力探测结果（设置窗口 / 后台）更新后，立即校正附件入口
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(capabilitiesChanged),
+            name: .ollamaFloatCapabilitiesChanged, object: nil
         )
         // 任一存储（历史/配置/密钥）写盘失败时收到提示
         NotificationCenter.default.addObserver(
@@ -563,6 +645,8 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
 
         // 「重试」按钮从网页侧发回原生的单向消息桥
         webView.configuration.userContentController.add(self, name: "retry")
+        webView.configuration.userContentController.add(self, name: "regenerate")
+        webView.configuration.userContentController.add(self, name: "editLast")
         webView.loadHTMLString(LocalHTML.string, baseURL: nil)
     }
 
@@ -588,70 +672,100 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
     // MARK: - UI 构建
 
     private func buildUI() {
+        let topBarHeight: CGFloat = 44
         let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         content.wantsLayer = true
-        // 配色跟随悬浮球：暗紫黑底（#181420），与玻璃球一致
+        // 配色跟随悬浮球：暗紫黑底（#181420），圆角描边让窗口更像现代卡片
         content.layer?.backgroundColor = NSColor(red: 0.094, green: 0.078, blue: 0.125, alpha: 1).cgColor
+        content.layer?.cornerRadius = 14
+        content.layer?.masksToBounds = true
+        content.layer?.borderWidth = 1
+        content.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
         window.contentView = content
 
-        // 标题栏（40pt）：标题 / 新对话 / 模型选择 / 关闭
-        let barHeight: CGFloat = 40
-        let bar = DragBarView(frame: NSRect(x: 0, y: height - barHeight, width: width, height: barHeight))
+        /// 图标按钮统一用 SF Symbols（系统无该符号时退回文字）
+        func styleIcon(_ button: NSButton, symbol: String, fallback: String,
+                       tint: NSColor, tooltip: String) {
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(tooltip)
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+                let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+                button.image = image.withSymbolConfiguration(config)
+                button.imagePosition = .imageOnly
+                button.contentTintColor = tint
+                button.title = ""
+            } else {
+                button.title = fallback
+                button.attributedTitle = NSAttributedString(
+                    string: fallback,
+                    attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                                 .foregroundColor: tint])
+            }
+        }
+
+        // 顶部栏（44pt）：左侧模型选择，右侧历史 / 新对话 / 关闭。
+        // 思考模式移到输入卡片工具行，顶栏只留最常用的导航
+        let bar = DragBarView(frame: NSRect(x: 0, y: height - topBarHeight, width: width, height: topBarHeight))
         bar.wantsLayer = true
-        // 标题栏：比内容区略亮的紫调（#241d30）
-        bar.layer?.backgroundColor = NSColor(red: 0.141, green: 0.114, blue: 0.188, alpha: 1).cgColor
+        bar.layer?.backgroundColor = NSColor(red: 0.125, green: 0.102, blue: 0.173, alpha: 1).cgColor
         content.addSubview(bar)
 
-        thinkPopup.frame = NSRect(x: 10, y: 7, width: 76, height: 25)
-        thinkPopup.isBordered = false          // 扁平样式，与原幽灵按钮一致
-        thinkPopup.font = NSFont.systemFont(ofSize: 11)
-        thinkPopup.target = self
-        thinkPopup.action = #selector(thinkModeChanged(_:))
-        // 五个模式项：title 即显示文案，representedObject 存 mode id
-        for item in Self.thinkModeItems {
-            let menuItem = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
-            menuItem.representedObject = item.id
-            menuItem.toolTip = item.tip
-            thinkPopup.menu?.addItem(menuItem)
-        }
-        bar.addSubview(thinkPopup)
-        selectCurrentThinkMode()
-
-        let clearButton = GhostButton(title: "新对话", target: self, action: #selector(clearChat))
-        clearButton.frame = NSRect(x: 92, y: 7, width: 58, height: 25)
-        bar.addSubview(clearButton)
-
-        historyButton.frame = NSRect(x: 154, y: 7, width: 44, height: 25)
-        historyButton.target = self
-        historyButton.action = #selector(showHistory)
-        bar.addSubview(historyButton)
-
-        modelPopup.frame = NSRect(x: width - 172, y: 8, width: 128, height: 24)
+        let barIconTint = NSColor(red: 0.80, green: 0.77, blue: 0.88, alpha: 1)
+        modelPopup.frame = NSRect(x: 10, y: 10, width: 88, height: 24)
+        modelPopup.isBordered = false
+        modelPopup.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        modelPopup.toolTip = "选择聊天使用的模型；悬浮显示当前模型服务"
         modelPopup.addItem(withTitle: Settings.shared.model)
+        updateModelPopupWidth()
         modelPopup.target = self
         modelPopup.action = #selector(modelChanged(_:))
         bar.addSubview(modelPopup)
 
+        historyButton.frame = NSRect(x: width - 104, y: 10, width: 26, height: 24)
+        styleIcon(historyButton, symbol: "clock.arrow.circlepath", fallback: "历",
+                  tint: barIconTint, tooltip: "历史会话")
+        historyButton.target = self
+        historyButton.action = #selector(showHistory)
+        bar.addSubview(historyButton)
+
+        let clearButton = GhostButton(title: "＋", target: self, action: #selector(clearChat))
+        clearButton.frame = NSRect(x: width - 70, y: 10, width: 26, height: 24)
+        styleIcon(clearButton, symbol: "square.and.pencil", fallback: "＋",
+                  tint: barIconTint, tooltip: "新对话")
+        bar.addSubview(clearButton)
+
         let closeButton = GhostButton(title: "✕", target: self, action: #selector(closeTapped))
-        closeButton.frame = NSRect(x: width - 36, y: 8, width: 26, height: 24)
-        closeButton.font = NSFont.systemFont(ofSize: 12)
+        closeButton.frame = NSRect(x: width - 38, y: 10, width: 26, height: 24)
+        styleIcon(closeButton, symbol: "xmark", fallback: "✕",
+                  tint: NSColor(red: 0.70, green: 0.67, blue: 0.78, alpha: 1), tooltip: "关闭窗口（Esc）")
         bar.addSubview(closeButton)
 
         // 消息展示区（WKWebView，内嵌渲染模板）
-        webView.frame = NSRect(x: 0, y: inputHeight, width: width, height: height - inputHeight - barHeight)
+        webView.frame = NSRect(x: 0, y: composerBaseHeight, width: width,
+                               height: height - composerBaseHeight - topBarHeight)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
         content.addSubview(webView)
 
-        // 输入区：能力关闭时 100pt（与旧版一致）；开启时 132pt（顶部留附件条）
-        let inputArea = NSView(frame: NSRect(x: 0, y: 0, width: width, height: inputHeight))
+        // 底部输入区：容器保持底色，内部放一张圆角输入卡片（快捷胶囊 / 附件 / 输入框 / 工具行）
+        let inputArea = NSView(frame: NSRect(x: 0, y: 0, width: width, height: composerBaseHeight))
         inputArea.wantsLayer = true
-        inputArea.layer?.backgroundColor = NSColor(red: 0.114, green: 0.09, blue: 0.157, alpha: 1).cgColor
+        inputArea.layer?.backgroundColor = NSColor(red: 0.094, green: 0.078, blue: 0.125, alpha: 1).cgColor
         content.addSubview(inputArea)
         self.inputArea = inputArea
 
+        composerCard.wantsLayer = true
+        composerCard.layer?.backgroundColor = NSColor(red: 0.141, green: 0.114, blue: 0.188, alpha: 1).cgColor
+        composerCard.layer?.cornerRadius = 14
+        composerCard.layer?.borderWidth = 1
+        composerCard.layer?.borderColor = NSColor.white.withAlphaComponent(0.07).cgColor
+        inputArea.addSubview(composerCard)
+
+        // 快捷动作：卡片顶部一排轻量胶囊（不再单独占一条工具栏）
+        compositionQuickActions()
+
         // 附件条：有附件时显示，横向排列（缩略图 + 文件名 + ×）。
-        // 放进横向滚动视图，多附件时不会挤出窗口
+        // 放进横向滚动视图，多附件时不会挤出卡片
         attachmentBar.orientation = .horizontal
         attachmentBar.spacing = 6
         attachmentBar.distribution = .fill
@@ -664,88 +778,166 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         attachmentScroll.drawsBackground = false
         attachmentScroll.borderType = .noBorder
         attachmentScroll.documentView = attachmentBar
-        inputArea.addSubview(attachmentScroll)
+        composerCard.addSubview(attachmentScroll)
 
-        // 📎 选择图片/文件
-        attachButton.font = .systemFont(ofSize: 13)
-        attachButton.toolTip = "选择图片或文件"
+        // 📎 选择图片/文件（放在输入卡片工具行最左）
         attachButton.target = self
         attachButton.action = #selector(chooseAttachment)
-        inputArea.addSubview(attachButton)
+        styleIcon(attachButton, symbol: "paperclip", fallback: "📎",
+                  tint: NSColor(red: 0.72, green: 0.68, blue: 0.82, alpha: 1),
+                  tooltip: "添加图片或文件")
+        composerCard.addSubview(attachButton)
 
+        // 思考模式下拉：放在输入卡片工具行，和附件按钮一组
+        thinkPopup.frame = .zero
+        thinkPopup.isBordered = false
+        thinkPopup.font = NSFont.systemFont(ofSize: 11)
+        thinkPopup.target = self
+        thinkPopup.action = #selector(thinkModeChanged(_:))
+        for item in Self.thinkModeItems {
+            let menuItem = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+            menuItem.representedObject = item.id
+            menuItem.toolTip = item.tip
+            thinkPopup.menu?.addItem(menuItem)
+        }
+        composerCard.addSubview(thinkPopup)
+        selectCurrentThinkMode()
+        updateThinkModeTooltip()
+
+        // 输入框：无边框，融进卡片里
         let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.scrollerStyle = .overlay
 
         inputView.autoresizingMask = [.width]
         inputView.isRichText = false
         inputView.font = NSFont.systemFont(ofSize: 13)
-        inputView.textColor = .white
-        inputView.backgroundColor = NSColor(red: 0.082, green: 0.063, blue: 0.125, alpha: 1)
-        inputView.drawsBackground = true
+        inputView.textColor = NSColor(red: 0.93, green: 0.92, blue: 0.95, alpha: 1)
+        inputView.backgroundColor = .clear
+        inputView.drawsBackground = false
+        inputView.textContainerInset = .zero
         inputView.insertionPointColor = .white
         inputView.onSend = { [weak self] in self?.sendTapped() }
         inputView.onEscape = { [weak self] in self?.hide() }
+        inputView.onArrowUp = { [weak self] in
+            guard let self else { return false }
+            return self.editPreviousUserMessage()
+        }
+        inputView.onArrowDown = { [weak self] in
+            guard let self else { return false }
+            return self.editNextUserMessage()
+        }
         inputView.onAttachments = { [weak self] in self?.addPendingAttachments($0) }
         inputView.onNotice = { [weak self] in self?.showAttachmentNotice($0) }
         inputView.delegate = self
         inputView.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = inputView
-        inputArea.addSubview(scroll)
+        composerCard.addSubview(scroll)
         self.inputScroll = scroll
 
-        // 输入框占位提示：无内容时显示，输入后自动隐藏。
-        // 用约束钉在输入框内顶部，输入区高度变化时不会与框体错位
-        let placeholder = NSTextField(labelWithString: "输入消息，回车发送（Shift+回车换行，Esc 关窗）")
-        placeholder.font = .systemFont(ofSize: 12)
-        placeholder.textColor = .secondaryLabelColor
+        // 输入框占位提示：无内容时显示；用约束钉在输入区左上角，高度变化时不与框体错位
+        let placeholder = NSTextField(labelWithString: "输入消息…")
+        placeholder.font = .systemFont(ofSize: 13)
+        placeholder.textColor = NSColor(red: 0.48, green: 0.44, blue: 0.56, alpha: 1)
         placeholder.translatesAutoresizingMaskIntoConstraints = false
-        inputArea.addSubview(placeholder)
+        composerCard.addSubview(placeholder)
         NSLayoutConstraint.activate([
-            placeholder.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 8),
-            placeholder.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 6),
-            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: scroll.trailingAnchor, constant: -8)
+            placeholder.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 2),
+            placeholder.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 8)
         ])
         inputPlaceholder = placeholder
 
-        // 唯一强调点：主色填充的发送键（亮紫 #a05cf0，与悬浮球精灵同色系）
-        sendButton.bezelColor = NSColor(red: 0.627, green: 0.361, blue: 0.941, alpha: 1)
-        sendButton.attributedTitle = NSAttributedString(
-            string: "发送",
-            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                         .foregroundColor: NSColor.white])
+        // 发送键：圆形主色按钮（亮紫 #7c4dff），生成中变成红色停止键
+        sendButton.isBordered = false
+        sendButton.wantsLayer = true
+        sendButton.layer?.cornerRadius = 15
+        sendButton.layer?.masksToBounds = true
+        sendButton.focusRingType = .none
         sendButton.target = self
         sendButton.action = #selector(sendOrStop)
-        inputArea.addSubview(sendButton)
+        composerCard.addSubview(sendButton)
+        updateSendButton(streaming: false)
 
         layoutInputArea()
     }
 
-    /// 输入区布局：能力关闭时完全沿用旧版 100pt 尺寸；开启时加高到 132pt 容纳 📎 与附件条。
-    /// placeholder 明确落在输入框内顶部，避免与框体错位。
+    /// 模型下拉宽度按当前模型名自适应：文字短就收窄，名字长则放宽，
+    /// 但最多到右侧按钮前，避免遮挡「历史 / 新对话 / 关闭」
+    private func updateModelPopupWidth() {
+        let title = modelPopup.titleOfSelectedItem ?? Settings.shared.model ?? ""
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
+        let wanted = textWidth + 34   // 下拉箭头 + 左右内边距
+        let maxWidth = width - 122    // x=10 起算，右侧按钮从 width-104 开始
+        modelPopup.frame.size.width = min(max(wanted, 88), maxWidth)
+    }
+
+    /// 生成输入卡片顶部的快捷动作胶囊
+    private func compositionQuickActions() {
+        composerCard.addSubview(quickActionBar)
+        for (index, template) in Self.quickActionTemplates.enumerated() {
+            let pill = PillButton(title: template.title, target: self,
+                                  action: #selector(quickActionTapped(_:)))
+            pill.tag = index
+            pill.toolTip = "插入 \(template.command)（也可直接在输入框输入）"
+            pill.attributedTitle = NSAttributedString(
+                string: template.title,
+                attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                             .foregroundColor: NSColor(red: 0.84, green: 0.80, blue: 0.99, alpha: 1)])
+            quickActionBar.addSubview(pill)
+        }
+    }
+
+
+    /// 输入区布局：底部 8pt 外边距 + 圆角卡片；带附件时卡片加高 34pt 显示附件条。
+    /// 消息区贴在输入区上方，快捷胶囊在卡片顶部，工具行在卡片底部。
     private func layoutInputArea() {
         guard let inputArea = inputArea, let scroll = inputScroll else { return }
-        let expanded = !attachButton.isHidden || !pendingAttachments.isEmpty
-        let h: CGFloat = expanded ? inputHeight : 100
-        let barHeight: CGFloat = 40
+        let topBarHeight: CGFloat = 44
+        let expanded = !pendingAttachments.isEmpty
+        let areaH = expanded ? composerExpandedHeight : composerBaseHeight
+        let cardH = areaH - 16
+        let cardW = width - 16
 
-        inputArea.frame = NSRect(x: 0, y: 0, width: width, height: h)
-        webView.frame = NSRect(x: 0, y: h, width: width, height: height - h - barHeight)
-        attachmentScroll.frame = NSRect(x: 8, y: h - 32, width: width - 16, height: 28)
+        inputArea.frame = NSRect(x: 0, y: 0, width: width, height: areaH)
+        composerCard.frame = NSRect(x: 8, y: 8, width: cardW, height: cardH)
+        webView.frame = NSRect(x: 0, y: areaH, width: width,
+                               height: height - areaH - topBarHeight)
 
-        let rowY: CGFloat = expanded ? 8 : 12
-        let rowH: CGFloat = expanded ? h - 48 : h - 24
-        let rowX: CGFloat = expanded ? 38 : 10
-        let rowW: CGFloat = expanded ? width - 38 - 74 - 8 : width - 92
+        // 快捷胶囊：卡片顶部一排，等分宽度
+        let chipsInset: CGFloat = 10
+        let chipGap: CGFloat = 5
+        let chipW = (cardW - chipsInset * 2 -
+                     CGFloat(Self.quickActionTemplates.count - 1) * chipGap) /
+                    CGFloat(Self.quickActionTemplates.count)
+        let chipY = cardH - 32
+        quickActionBar.frame = NSRect(x: chipsInset, y: chipY,
+                                      width: cardW - chipsInset * 2, height: 22)
+        for button in quickActionBar.subviews.compactMap({ $0 as? NSButton }) {
+            button.frame = NSRect(x: CGFloat(button.tag) * (chipW + chipGap), y: 0,
+                                  width: chipW, height: 22)
+        }
 
-        scroll.frame = NSRect(x: rowX, y: rowY, width: rowW, height: rowH)
+        // 附件条：位于快捷胶囊下方，只在有附件时占高度
+        let attachY = cardH - 64
+        attachmentScroll.frame = NSRect(x: 10, y: attachY, width: cardW - 20, height: 28)
+
+        // 输入框：卡片中部；上方给快捷胶囊/附件条留位置，下方给工具行留 36pt
+        let inputLimit = expanded ? (attachY - 6) : (chipY - 6)
+        let inputY: CGFloat = 36
+        let inputH = max(40, inputLimit - inputY)
+        scroll.frame = NSRect(x: 10, y: inputY, width: cardW - 20, height: inputH)
         inputView.frame = NSRect(origin: .zero,
-                                 size: NSSize(width: rowW - (expanded ? 8 : 20),
-                                              height: rowH - (expanded ? 4 : 2)))
-        sendButton.frame = NSRect(x: width - 74, y: rowY, width: 64, height: rowH)
-        attachButton.frame = NSRect(x: 8, y: rowY, width: 26, height: 26)
+                                 size: NSSize(width: cardW - 20 - 16, height: inputH - 2))
+
+        // 工具行：📎 + 思考模式（左），圆形发送键（右）；
+        // 会话动作按钮已放到消息区末尾的状态栏，不再占输入卡片空间
+        attachButton.frame = NSRect(x: 10, y: 8, width: 24, height: 24)
+        thinkPopup.frame = NSRect(x: 38, y: 8, width: 78, height: 24)
+        sendButton.frame = NSRect(x: cardW - 40, y: 7, width: 30, height: 30)
     }
 
     private func configureWindow() {
@@ -984,6 +1176,12 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         thinkPopup.selectItem(at: index)
     }
 
+    /// 思考模式下拉的悬浮提示：当前档位 + 具体含义
+    private func updateThinkModeTooltip() {
+        let item = thinkPopup.selectedItem
+        thinkPopup.toolTip = item?.toolTip ?? "切换回复模式与携带的历史长度"
+    }
+
     @objc private func thinkModeChanged(_ sender: NSPopUpButton) {
         guard let item = sender.selectedItem,
               let modeID = item.representedObject as? String else { return }
@@ -994,6 +1192,7 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         }
         let selected = Self.thinkModeItems.first { $0.id == modeID }
         Settings.shared.thinkMode = ThinkMode(rawValue: modeID) ?? .normal
+        updateThinkModeTooltip()
         // 立即生效：发送链路直接读 Settings.shared.thinkMode，此处只更新提示与深度模式提醒
         callJS("setStatus", [selected?.hint ?? "已切换模式"])
         if modeID == "deep" { refreshDeepModeNotice() }
@@ -1012,26 +1211,32 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         }
         let title = item.title
         Settings.shared.model = title
+        updateModelPopupWidth()
         let isCustom = customModelTitles.contains(title)
         Settings.shared.modelSource = isCustom ? .custom : .local
         // 同步"当前服务"：本地 → 回内置 Ollama；自定义 → 激活归属配置（分组列表不受影响）
         ModelServiceRouter.shared.syncActiveProvider(isCustom: isCustom, ownerID: customModelOwners[title])
         updateAttachmentUI()
-        refreshBuiltinVisionCapability()
+        refreshModelCapabilities()
         callJS("setStatus", ["已切换模型：\(title)（\(isCustom ? "自定义服务" : "本地 Ollama")）"])
     }
 
     @objc private func providerChanged() {
         refreshModels(force: true)   // 配置变更：绕过缓存强制刷新
         updateAttachmentUI()
-        refreshBuiltinVisionCapability()
+        refreshModelCapabilities()
+    }
+
+    /// 能力探测结果更新（通知可能在主线程发出，直接刷新附件入口）
+    @objc private func capabilitiesChanged() {
+        updateAttachmentUI()
     }
 
     /// 分组拉取模型：自定义配置的远端模型在上，内置 Ollama 本地模型始终在下方。
     /// force=false 时 5 分钟内走缓存（开窗不再重复拉远端）；配置变更后 force 刷新
     private func refreshModels(force: Bool = false) {
-        // 显示当前生效的服务，便于确认是否已切换到自定义模型
-        callJS("setStatus", ["当前模型服务：\(ModelServiceRouter.shared.currentDescription)"])
+        // 顶栏模型下拉的悬浮提示显示当前生效服务，不再往消息区状态栏写常驻文字
+        modelPopup.toolTip = "当前模型服务：\(ModelServiceRouter.shared.currentDescription)"
         Task { [weak self] in
             guard let self = self else { return }
             // 自定义列表来自所有已配置服务（与"当前服务哪个"解耦）；
@@ -1060,12 +1265,18 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
 
                 if !custom.isEmpty {
                     self.addMenuHeader("── 自定义模型 ──")
-                    custom.forEach { self.modelPopup.addItem(withTitle: $0) }
+                    custom.forEach { name in
+                        self.modelPopup.addItem(withTitle: name)
+                        self.modelPopup.item(withTitle: name)?.toolTip = "自定义服务模型：\(name)（选中后自动切换到所属服务）"
+                    }
                     self.modelPopup.menu?.addItem(NSMenuItem.separator())
                 }
                 if !local.isEmpty {
                     self.addMenuHeader("── 本地模型（Ollama）──")
-                    local.forEach { self.modelPopup.addItem(withTitle: $0) }
+                    local.forEach { name in
+                        self.modelPopup.addItem(withTitle: name)
+                        self.modelPopup.item(withTitle: name)?.toolTip = "本地 Ollama 模型：\(name)"
+                    }
                 }
 
                 // 恢复选择；不在列表中则回退到第一个真实模型项
@@ -1078,6 +1289,7 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
                     self.modelPopup.addItem(withTitle: current)
                     self.modelPopup.selectItem(withTitle: current)
                 }
+                self.updateModelPopupWidth()
                 if let selected = self.modelPopup.titleOfSelectedItem {
                     Settings.shared.model = selected
                     Settings.shared.modelSource = self.customModelTitles.contains(selected) ? .custom : .local
@@ -1085,8 +1297,8 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
                     ModelServiceRouter.shared.syncActiveProvider(
                         isCustom: Settings.shared.modelSource.isCustom,
                         ownerID: self.customModelOwners[selected])
-                    // 内置模型切换后重新探测视觉能力（自定义走配置开关）
-                    self.refreshBuiltinVisionCapability()
+                    // 选中模型后重新探测图片/文件能力（自定义走模型探测，内置走 /api/show）
+                    self.refreshModelCapabilities()
                 }
 
                 self.showModelListStatus(customError: customError, localError: localError)
@@ -1115,7 +1327,7 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
 
     /// 模型列表刷新后的状态栏提示：有待显示的"特别提醒"时优先显示它；
     /// 否则把"本地连不上"和"自定义拉取失败"分开说明，谁有问题说谁，互不覆盖；
-    /// 都正常时不动状态栏（保留前面显示的"当前模型服务：…"）
+    /// 都正常时不动状态栏（保留已有提示或保持空白）
     private func showModelListStatus(customError: String?, localError: String?) {
         guard !(stickyStatusPending && stickyStatus != nil) else {
             flushStickyStatus()
@@ -1147,13 +1359,24 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
     // MARK: - 附件输入
 
     /// 当前服务允许的附件类型：
-    /// - 自定义服务：按配置的两个开关
+    /// - 自定义服务：用户开关 + 当前模型探测结论（明确不支持时强制关闭）
     /// - 内置 Ollama：文件恒关闭；图片仅在 /api/show 探测到 vision 时开启
     private var activeCapabilities: (images: Bool, files: Bool) {
         if Settings.shared.modelSource.isCustom, let config = ProviderStore.shared.activeConfig() {
+            // 下拉框可以选同一服务的任意子模型，能力必须按“当前选中的模型”取偏好与缓存
+            let selectedModel = Settings.shared.model
+            let prefs = config.capabilityPrefs(for: selectedModel)
+            let report = ModelCapabilityProbe.shared.cachedReport(
+                protocolType: config.protocolType,
+                baseURL: config.baseURL,
+                model: selectedModel)
+            let effective = ModelCapabilityReport.effective(
+                savedImages: prefs.supportsImages,
+                savedFiles: prefs.supportsFiles,
+                report: report)
             return AttachmentCapabilities.resolve(isCustom: true,
-                                                  configImages: config.supportsImages,
-                                                  configFiles: config.supportsFiles,
+                                                  configImages: effective.images,
+                                                  configFiles: effective.files,
                                                   builtinVision: false)
         }
         let model = ModelServiceRouter.shared.currentModel
@@ -1164,27 +1387,72 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
                                               builtinVision: vision)
     }
 
-    /// 切换模型/服务后重新探测内置 Ollama 的视觉能力。
-    /// 探测结果按「地址|模型」缓存，重复调用不会频繁请求 /api/show
-    private func refreshBuiltinVisionCapability() {
-        guard !Settings.shared.modelSource.isCustom else {
+    /// 切换模型/服务后重新探测附件能力。
+    /// 自定义模型：按当前下拉框选中的模型探测（缓存 30 分钟），用于校正配置级开关；
+    /// 内置 Ollama：走 /api/show 的 capabilities。探测结果按「地址|模型」缓存。
+    private func refreshModelCapabilities() {
+        customCapabilityTask?.cancel()
+        customCapabilityTask = nil
+        customCapabilityKey = nil
+
+        guard Settings.shared.modelSource.isCustom else {
             builtinVisionSupported = false
             builtinVisionModel = nil
+            let model = ModelServiceRouter.shared.currentModel
+            Task { [weak self] in
+                let supported = await ModelServiceRouter.shared.supportsVisionForLocalModel(model) ?? false
+                await MainActor.run {
+                    guard let self = self,
+                          !Settings.shared.modelSource.isCustom,
+                          ModelServiceRouter.shared.currentModel == model else { return }
+                    self.builtinVisionSupported = supported
+                    self.builtinVisionModel = model
+                    self.updateAttachmentUI()
+                }
+            }
             updateAttachmentUI()
             return
         }
-        let model = ModelServiceRouter.shared.currentModel
-        Task { [weak self] in
-            let supported = await ModelServiceRouter.shared.supportsVisionForLocalModel(model) ?? false
+
+        builtinVisionSupported = false
+        builtinVisionModel = nil
+        guard let config = ProviderStore.shared.activeConfig() else {
+            updateAttachmentUI()
+            return
+        }
+        // 所有子模型的附件能力都关着时没有附件入口，不必为聊天窗额外发探测请求
+        guard config.hasAnyCapabilityEnabled else {
+            updateAttachmentUI()
+            return
+        }
+        let selectedModel = Settings.shared.model
+        let key = ModelCapabilityProbe.cacheKey(protocolType: config.protocolType,
+                                                baseURL: config.baseURL,
+                                                model: selectedModel)
+        customCapabilityKey = key
+        // 设置窗口刚探测过 / 30 分钟内查过：直接校正，不重复发请求
+        if ModelCapabilityProbe.shared.cachedReport(protocolType: config.protocolType,
+                                                    baseURL: config.baseURL,
+                                                    model: selectedModel) != nil {
+            updateAttachmentUI()
+            return
+        }
+
+        // 后台探测当前模型；完成前先按配置开关显示，完成后自动校正
+        var probeConfig = config
+        probeConfig.model = selectedModel
+        let apiKey = KeychainStore.shared.get(for: config.keychainAccount)
+        customCapabilityTask = Task { [weak self] in
+            _ = await ModelCapabilityProbe.shared.probe(config: probeConfig, apiKey: apiKey)
             await MainActor.run {
                 guard let self = self,
-                      !Settings.shared.modelSource.isCustom,
-                      ModelServiceRouter.shared.currentModel == model else { return }
-                self.builtinVisionSupported = supported
-                self.builtinVisionModel = model
+                      !Task.isCancelled,
+                      Settings.shared.modelSource.isCustom,
+                      self.customCapabilityKey == key else { return }
                 self.updateAttachmentUI()
             }
         }
+        updateAttachmentUI()
     }
 
     /// 附件被拒绝/截断时的统一提示（状态栏 + 轻提示音）
@@ -1365,34 +1633,173 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         return json
     }
 
+    /// 当前电脑本地时间（含时区/星期），作为 system 消息给模型，帮助其回答日期时间类问题
+    private static func systemTimeMessage() -> ChatMessage {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss EEEE（ZZZZ）"
+        let now = f.string(from: Date())
+        return ChatMessage(
+            role: .system,
+            content: "当前电脑本地时间：\(now)。回答涉及现在、今天、昨天、明天、日期、时间、星期的问题时，以这个时间为准。"
+        )
+    }
+
+    /// 仅用于本次请求的 system 消息（不写入会话历史）
+    private static func systemMessagesForRequest(extra: String? = nil) -> [ChatMessage] {
+        var result: [ChatMessage] = []
+        let prompt = Settings.shared.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prompt.isEmpty {
+            result.append(ChatMessage(role: .system, content: prompt))
+        }
+        if let extra = extra?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            result.append(ChatMessage(role: .system, content: extra))
+        }
+        result.append(systemTimeMessage())
+        return result
+    }
+
+    // MARK: - 快捷动作
+
+    private struct QuickAction {
+        let command: String
+        let title: String
+        let hint: String
+        let instruction: String
+    }
+
+    struct QuickActionTemplate {
+        let command: String
+        let title: String
+    }
+
+    static let quickActionTemplates: [QuickActionTemplate] = [
+        QuickActionTemplate(command: "/总结", title: "总结"),
+        QuickActionTemplate(command: "/翻译", title: "翻译"),
+        QuickActionTemplate(command: "/润色", title: "润色"),
+        QuickActionTemplate(command: "/解释", title: "解释"),
+        QuickActionTemplate(command: "/待办", title: "待办"),
+    ]
+
+    private static let quickActions: [QuickAction] = [
+        QuickAction(command: "/总结", title: "总结", hint: "总结要点",
+                    instruction: "请总结下面内容，提炼关键要点，简洁清晰。"),
+        QuickAction(command: "/翻译", title: "翻译", hint: "翻译成自然中文/英文",
+                    instruction: "请翻译下面内容。若原文主要是中文，翻译成自然英文；若原文主要是其他语言，翻译成自然中文。保留专有名词和代码。"),
+        QuickAction(command: "/润色", title: "润色", hint: "润色文字",
+                    instruction: "请润色下面内容，使表达更自然、清楚、得体，保留原意，不要夸张。"),
+        QuickAction(command: "/解释", title: "解释代码/内容", hint: "解释含义",
+                    instruction: "请解释下面内容的含义。若是代码，说明它做什么、关键逻辑和潜在问题。"),
+        QuickAction(command: "/待办", title: "提取待办", hint: "提取待办事项",
+                    instruction: "请从下面内容中提取待办事项，用简洁的 Markdown 清单列出；没有明确待办就说“没有明确待办”。"),
+    ]
+
+    /// 点击输入区上方的快捷按钮：按 tag 找到对应命令
+    @objc private func quickActionTapped(_ sender: NSButton) {
+        guard Self.quickActionTemplates.indices.contains(sender.tag) else { return }
+        applyQuickActionTemplate(Self.quickActionTemplates[sender.tag].command)
+    }
+
+    func applyQuickActionTemplate(_ command: String) {
+        show()
+        let trimmed = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 已经是同一个命令前缀就不重复插入
+        if trimmed.hasPrefix(command + " ") || trimmed == command {
+            window.makeFirstResponder(inputView)
+            return
+        }
+        let prefix = command + " "
+        if trimmed.isEmpty {
+            inputView.string = prefix
+        } else if trimmed.hasPrefix("/") {
+            // 替换已有命令
+            if let range = trimmed.range(of: "\\s|\\n", options: .regularExpression) {
+                let rest = String(trimmed[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                inputView.string = rest.isEmpty ? prefix : prefix + rest
+            } else {
+                inputView.string = prefix
+            }
+        } else {
+            inputView.string = prefix + trimmed
+        }
+        inputPlaceholder?.isHidden = !inputView.string.isEmpty
+        window.makeFirstResponder(inputView)
+        let ns = inputView.string as NSString
+        inputView.setSelectedRange(NSRange(location: ns.length, length: 0))
+        callJS("setStatus", ["已插入快捷动作 \(command)，补充内容后回车发送"])
+    }
+
+
     // MARK: - 发送与流式输出
 
     @objc private func sendTapped() {
-        let text = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         let pending = pendingAttachments
-        guard (!text.isEmpty || !pending.isEmpty), !isStreaming else { return }
+        guard (!raw.isEmpty || !pending.isEmpty), !isStreaming else { return }
+
+        var textToSend = raw
+        var extraSystem: String? = nil
+        if let action = Self.quickActions.first(where: { raw == $0.command || raw.hasPrefix($0.command + " ") || raw.hasPrefix($0.command + "\n") }) {
+            let body = String(raw.dropFirst(action.command.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.isEmpty {
+                if pending.isEmpty {
+                    callJS("setStatus", ["请输入内容，例如：\(action.command) 要处理的文本"])
+                    return
+                }
+                textToSend = "\(action.instruction)\n\n请根据我提供的附件内容处理。"
+                extraSystem = "请按用户指定的快捷动作执行，输出直接可用。"
+            } else {
+                textToSend = "\(action.instruction)\n\n内容：\n\(body)"
+                extraSystem = "请按用户指定的快捷动作执行，输出直接可用。"
+            }
+        }
+
         inputView.string = ""
         pendingAttachments.removeAll()
         refreshAttachmentBar()
-        sendText(text, attachments: pending)
+        sendText(textToSend, attachments: pending, extraSystemPrompt: extraSystem)
     }
 
-    /// 实际发送主体：正常输入与「重试」共用
-    private func sendText(_ text: String, attachments: [PendingAttachment] = []) {
+    /// 实际发送主体：正常输入与「重试/重新生成」共用
+    private func sendText(_ text: String, attachments: [PendingAttachment] = [], extraSystemPrompt: String? = nil) {
         let (content, metas, payloads) = composeMessage(text, attachments: attachments)
         var userMessage = ChatMessage(role: .user, content: content, attachments: metas)
         userMessage.imagePayloads = payloads
-        messages.append(userMessage)
+        sendPreparedUserMessage(userMessage, extraSystemPrompt: extraSystemPrompt)
+    }
+
+    /// 发送已组装好的用户消息（用于重试/重新生成，避免重复提取附件）
+    private func resendPreparedMessage(_ message: ChatMessage) {
+        sendPreparedUserMessage(message)
+    }
+
+    private static func imagePayloads(for attachments: [ChatAttachment]) -> [ChatImagePayload] {
+        let store = AttachmentStore.shared
+        return attachments.compactMap { att in
+            guard att.kind == .image, let data = store.load(att.storedName) else { return nil }
+            return ChatImagePayload(data: data, mimeType: att.mimeType)
+        }
+    }
+
+    private func sendPreparedUserMessage(_ userMessage: ChatMessage, extraSystemPrompt: String? = nil) {
+        var msg = userMessage
+        if msg.imagePayloads.isEmpty {
+            msg.imagePayloads = Self.imagePayloads(for: msg.attachments)
+        }
+        messages.append(msg)
         persistCurrentSession()
         inputPlaceholder?.isHidden = false
+        inputDraft = ""
+        inputHistoryIndex = nil
 
-        callJS("showRetry", [false])   // 新一轮开始：撤掉上一轮的「重试」
-        callJS("appendUserMessage", [content, Self.renderedAttachmentsJSON(metas)])
+        updateActionButtons(retry: false, regen: false, edit: false)   // 新一轮开始：撤掉上一轮的动作按钮
+        callJS("appendUserMessage", [msg.content, Self.renderedAttachmentsJSON(msg.attachments)])
         // qwen3 等推理模型先输出 thinking（content 为空），先给出反馈避免看似卡住
         callJS("setStatus", ["思考中…"])
         isStreaming = true
         // 发送键进入"停止"态（生成中可随时点击中止）
-        setSendButtonState(streaming: true)
+        updateSendButton(streaming: true)
 
         // 代号自增：本次请求之后的超时/迟到回调都靠它识别
         requestGeneration += 1
@@ -1420,6 +1827,8 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
             }
         }
         let selectedModel = ModelServiceRouter.shared.currentModel
+        // 注入系统提示词 + 当前电脑时间：只用于本次请求，不写入会话历史
+        let requestMessages = Self.systemMessagesForRequest(extra: extraSystemPrompt) + snapshot
         let accumulated = TextBox()
         let started = BoolFlag()
         currentAccumulated = accumulated
@@ -1431,7 +1840,7 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
             do {
                 await MainActor.run { self.callJS("beginAI", []) }
                 try await ModelServiceRouter.shared.streamChat(
-                    messages: snapshot,
+                    messages: requestMessages,
                     model: selectedModel,
                     deepThink: Settings.shared.isDeepThink
                 ) { chunk, kind in
@@ -1455,13 +1864,14 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
                     self.messages.append(reply)
                     self.persistCurrentSession()
                     self.callJS("endAI", [])
-                    self.callJS("showRetry", [false])   // 成功收尾：不需要重试
+                    let hasUser = self.messages.contains(where: { $0.role == .user })
+                    self.updateActionButtons(retry: false, regen: hasUser, edit: hasUser)   // 成功收尾：只留重新生成/编辑
                     // 裁剪提示放在回复完成后显示，避免顶掉"正在生成…"；
                     // 覆盖掉这里不设置的常规状态也没关系，下一轮发送会重新设置
                     self.callJS("setStatus", [trimmedNotice ?? ""])
                     self.isStreaming = false
                     self.currentAccumulated = nil
-                    self.setSendButtonState(streaming: false)
+                    self.updateSendButton(streaming: false)
                 }
             } catch {
                 await MainActor.run {
@@ -1512,11 +1922,26 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         if isStreaming { stopGeneration() } else { sendTapped() }
     }
 
-    private func setSendButtonState(streaming: Bool) {
+    /// 圆形发送键双态：空闲 = 紫色 ↑ 发送；生成中 = 红色 ■ 停止
+    private func updateSendButton(streaming: Bool) {
+        let bg = streaming
+            ? NSColor(red: 0.93, green: 0.36, blue: 0.42, alpha: 1)
+            : NSColor(red: 0.486, green: 0.302, blue: 1.0, alpha: 1)
+        sendButton.layer?.backgroundColor = bg.cgColor
         sendButton.attributedTitle = NSAttributedString(
-            string: streaming ? "停止" : "发送",
-            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            string: streaming ? "■" : "↑",
+            attributes: [.font: NSFont.systemFont(ofSize: streaming ? 11 : 15, weight: .bold),
                          .foregroundColor: NSColor.white])
+        sendButton.toolTip = streaming ? "停止生成" : "发送（回车）"
+        sendButton.setAccessibilityLabel(streaming ? "停止生成" : "发送")
+    }
+
+    /// 对话末尾动作按钮显隐（所有状态变化统一走这里）。
+    /// 按钮本体在 LocalHTML 的状态栏里，点击通过 WKWebView 桥回到原生重试/重生成/编辑逻辑。
+    private func updateActionButtons(retry: Bool, regen: Bool, edit: Bool) {
+        callJS("showRetry", [retry])
+        callJS("showRegen", [regen])
+        callJS("showEdit", [edit])
     }
 
     /// 用户点击停止：取消请求，保留已生成的半截内容
@@ -1532,7 +1957,8 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
     /// 中断（停止/超时/出错）的统一收尾：保留半截内容、解锁界面。
     /// 同时显示「↺ 重试」，把最后一轮原样重发
     private func finishInterrupted(partial: String, notice: String, isErrorStyle: Bool) {
-        callJS("showRetry", [true])
+        let hasUser = messages.contains(where: { $0.role == .user })
+        updateActionButtons(retry: hasUser, regen: hasUser && !isErrorStyle, edit: hasUser)
         if partial.isEmpty {
             if isErrorStyle {
                 callJS("setAIError", [notice])          // 没收到内容：气泡整体替换为错误提示
@@ -1549,7 +1975,7 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         }
         currentAccumulated = nil
         isStreaming = false
-        setSendButtonState(streaming: false)
+        updateSendButton(streaming: false)
         generationTask = nil
     }
 
@@ -1615,7 +2041,11 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         messages.removeAll()
         inputView.string = ""
         inputPlaceholder?.isHidden = false
-        callJS("showRetry", [false])   // 新对话没有"最后一轮"可重试
+        inputDraft = ""
+        inputHistoryIndex = nil
+        pendingRetryMessage = nil
+        pendingStatusAfterLoad = nil
+        updateActionButtons(retry: false, regen: false, edit: false)   // 新对话没有"最后一轮"可重试
         callJS("clearChat", [])
     }
 
@@ -1624,26 +2054,120 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         inputPlaceholder?.isHidden = !inputView.string.isEmpty
     }
 
+    // MARK: - 重试 / 重新生成 / 编辑上一条
+
+    private func editLastUserMessage() {
+        guard !isStreaming, let lastUser = messages.last(where: { $0.role == .user }) else { return }
+        if let idx = messages.lastIndex(where: { $0.id == lastUser.id }) {
+            messages.removeSubrange(idx...)
+        }
+        persistCurrentSession()
+        // 恢复附件为待发送状态（图片/文件都可恢复）；正文里已包含文件提取文本，保留原样便于用户编辑
+        pendingAttachments = Self.pendingAttachments(from: lastUser.attachments)
+        refreshAttachmentBar()
+        inputView.string = lastUser.content
+        inputPlaceholder?.isHidden = !lastUser.content.isEmpty
+        inputDraft = ""
+        inputHistoryIndex = nil
+        pendingStatusAfterLoad = "已载入上一条消息，可修改后发送"
+        webView.loadHTMLString(LocalHTML.string, baseURL: nil)
+        show()
+        window.makeFirstResponder(inputView)
+    }
+
+    private static func pendingAttachments(from attachments: [ChatAttachment]) -> [PendingAttachment] {
+        let store = AttachmentStore.shared
+        return attachments.compactMap { att in
+            guard let data = store.load(att.storedName) else { return nil }
+            return PendingAttachment(data: data, fileName: att.fileName,
+                                     mimeType: att.mimeType, kind: att.kind)
+        }
+    }
+
+    /// 上方向键：输入框为空或正在浏览历史时，回填上一条用户消息
+    private func editPreviousUserMessage() -> Bool {
+        guard !isStreaming else { return false }
+        let history = messages.filter { $0.role == .user }.map(\.content)
+        guard !history.isEmpty else { return false }
+        let text = inputView.string
+        let cursorAtStart = (inputView.selectedRange().location == 0)
+        let canTakeOver = text.isEmpty || inputHistoryIndex != nil || cursorAtStart
+        guard canTakeOver else { return false }
+
+        if inputHistoryIndex == nil {
+            inputDraft = text
+            inputHistoryIndex = history.count - 1
+        } else if let idx = inputHistoryIndex, idx > 0 {
+            inputHistoryIndex = idx - 1
+        }
+        guard let idx = inputHistoryIndex else { return false }
+        inputView.string = history[idx]
+        inputPlaceholder?.isHidden = !history[idx].isEmpty
+        inputView.setSelectedRange(NSRange(location: (history[idx] as NSString).length, length: 0))
+        return true
+    }
+
+    private func editNextUserMessage() -> Bool {
+        guard !isStreaming, let idx = inputHistoryIndex else { return false }
+        let history = messages.filter { $0.role == .user }.map(\.content)
+        let canTakeOver = inputView.string.isEmpty || inputHistoryIndex != nil
+        guard canTakeOver else { return false }
+        if idx < history.count - 1 {
+            let next = idx + 1
+            inputHistoryIndex = next
+            inputView.string = history[next]
+            inputPlaceholder?.isHidden = !history[next].isEmpty
+            inputView.setSelectedRange(NSRange(location: (history[next] as NSString).length, length: 0))
+        } else {
+            inputHistoryIndex = nil
+            inputView.string = inputDraft
+            inputPlaceholder?.isHidden = !inputDraft.isEmpty
+            inputView.setSelectedRange(NSRange(location: (inputDraft as NSString).length, length: 0))
+        }
+        return true
+    }
+
     // MARK: - 重试与存储提示
 
-    /// 网页侧「↺ 重试」点击：把最后一条用户提问原样重发。
+    /// 重试/重新生成：把最后一条用户提问原样重发。
     /// 之前那轮如果留下了半截回复或空气泡，先撤掉，避免对话里出现重复的提问
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        guard message.name == "retry", !isStreaming,
-              let lastUser = messages.last(where: { $0.role == .user }) else { return }
+    private func retryLastUserMessage() { resendLastUserMessage() }
+    private func regenerateLastUserMessage() { resendLastUserMessage() }
+
+    private func resendLastUserMessage() {
+        guard !isStreaming, let lastUser = messages.last(where: { $0.role == .user }) else { return }
         // 回退到"最后一条用户消息之前"，被撤掉的半截回复不进历史
         if let idx = messages.lastIndex(where: { $0.id == lastUser.id }) {
             messages.removeSubrange(idx...)
         }
         // 界面同步：整页按裁剪后的 messages 重载（最简单可靠，不需要逐个删气泡）
+        var retry = lastUser
+        retry.imagePayloads = Self.imagePayloads(for: lastUser.attachments)
+        pendingRetryMessage = retry
+        updateActionButtons(retry: false, regen: false, edit: false)
         webView.loadHTMLString(LocalHTML.string, baseURL: nil)
-        // 页面加载是异步的，等 didFinish 把历史画完再发
-        pendingRetryText = lastUser.content
     }
 
-    /// 重试时等页面重载完成后再发出的提问
-    private var pendingRetryText: String?
+    /// 网页侧兼容：旧版网页按钮若仍发回 retry / regenerate / editLast 消息，转给同一套原生逻辑
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard !isStreaming else { return }
+        switch message.name {
+        case "retry":
+            retryLastUserMessage()
+        case "regenerate":
+            regenerateLastUserMessage()
+        case "editLast":
+            editLastUserMessage()
+        default:
+            break
+        }
+    }
+
+    /// 重试/重新生成时等页面重载完成后再发出的消息（已组装好，避免重复提取附件）
+    private var pendingRetryMessage: ChatMessage?
+    /// 页面重载后补一条状态栏提示
+    private var pendingStatusAfterLoad: String?
 
     /// 存储写盘失败：只提示，不打断使用（下次成功写入会自动恢复）
     @objc private func saveFailed(_ notification: Notification) {
@@ -1669,12 +2193,22 @@ final class ChatWindowController: NSObject, WKNavigationDelegate, NSTextViewDele
         }
         let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("[]".utf8)
         callJS("loadHistory", [String(data: data, encoding: .utf8) ?? "[]"])
+        let hasUser = messages.contains(where: { $0.role == .user })
+        let canShow = hasUser && pendingRetryMessage == nil
+        updateActionButtons(retry: false,
+                            regen: canShow && pendingStatusAfterLoad == nil,
+                            edit: canShow)
         // 页面就绪后补发留到现在的提醒（应用启动即设置、聊天窗后打开的场景）
         flushStickyStatus()
-        // 重试：历史画完后再把提问发出去，保证界面上顺序正确
-        if let retryText = pendingRetryText {
-            pendingRetryText = nil
-            sendText(retryText)
+        if let status = pendingStatusAfterLoad {
+            pendingStatusAfterLoad = nil
+            callJS("setStatus", [status])
+        }
+        // 重试/重新生成：历史画完后再把上一条用户消息重发出去
+        if let retryMessage = pendingRetryMessage {
+            pendingRetryMessage = nil
+            updateActionButtons(retry: false, regen: false, edit: false)
+            resendPreparedMessage(retryMessage)
         }
     }
 

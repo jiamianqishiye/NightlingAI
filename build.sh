@@ -40,6 +40,7 @@ echo "==> [3/4] 移除隔离属性（本地编译产物可双击运行）"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 
 # 编译后自动覆盖安装到 /Applications（已安装才拷，避免强塞给不想装的用户）
+INSTALLED=0
 if [ "$INSTALL" = "1" ] && [ -d "/Applications/${APP_NAME}.app" ]; then
   echo "==> 自动安装：覆盖 /Applications/${APP_NAME}.app"
   # 正在运行的旧实例先退出（兼容改名前的 OllamaFloat 进程名）
@@ -53,9 +54,18 @@ if [ "$INSTALL" = "1" ] && [ -d "/Applications/${APP_NAME}.app" ]; then
     rm -rf "/Applications/OllamaFloat.app"
     echo "    已移除旧版：/Applications/OllamaFloat.app"
   fi
+  # 安装完成后移除项目目录副本，避免启动台/Spotlight 显示两份同名 App
+  rm -rf "$APP_BUNDLE"
+  echo "    已移除项目目录副本：$APP_BUNDLE"
   echo "    已更新：/Applications/${APP_NAME}.app（运行：open /Applications/${APP_NAME}.app）"
+  INSTALLED=1
 fi
 
 echo "==> [4/4] 完成"
-echo "    产物：$APP_BUNDLE"
-echo "    运行：open \"$APP_BUNDLE\""
+if [ "$INSTALLED" = "1" ]; then
+  echo "    产物：/Applications/${APP_NAME}.app"
+  echo "    运行：open \"/Applications/${APP_NAME}.app\""
+else
+  echo "    产物：$APP_BUNDLE"
+  echo "    运行：open \"$APP_BUNDLE\""
+fi

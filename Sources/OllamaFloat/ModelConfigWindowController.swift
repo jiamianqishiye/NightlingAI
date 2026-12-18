@@ -61,9 +61,32 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
     private let timeoutField = NSTextField()
     private let enabledCheck = NSButton(checkboxWithTitle: "启用此配置（停用后不出现在模型下拉框）",
                                         target: nil, action: nil)
-    /// 多模态能力开关（图片 / 文件独立）：关闭时聊天窗口不提供对应附件入口
-    private let imagesCheck = NSButton(checkboxWithTitle: "支持图片输入", target: nil, action: nil)
-    private let filesCheck = NSButton(checkboxWithTitle: "支持文件附件", target: nil, action: nil)
+    /// 一个服务可以有多个子模型（如 LongCat-2.5-Preview / LongCat-2.5 / LongCat-2.0）。
+    /// 能力必须按模型探测、按模型勾选：只有探测明确支持的项才出现勾选框。
+    private let capabilityButton = NSButton(title: "探测全部", target: nil, action: nil)
+    private let manageButton = NSButton(title: "子模型能力…", target: nil, action: nil)
+    private let capabilityStatusLabel = NSTextField(labelWithString: "")
+    /// 当前表单（选中配置或新建草稿）的按模型能力偏好
+    private var formCapabilityPrefs: [String: ModelCapabilityPrefs] = [:]
+    /// 每个配置的子模型探测摘要：模型列表 + 各模型结论
+    private var capabilitySummaries: [UUID: ConfigCapabilitySummary] = [:]
+    /// 每个配置当前探测任务的令牌；输入变化或重新探测时旧结果直接丢弃
+    private var capabilityProbeTokens: [UUID: UUID] = [:]
+    /// 新建配置的稳定草稿 id：探测与保存必须用同一个 id
+    private var draftID = UUID()
+    /// 能力行在详情面板里的 y 坐标
+    private var capabilityRowY: CGFloat = 0
+    /// 子模型能力面板（sheet），需要强引用
+    private var modelSheet: ModelCapabilitySheetController?
+
+    /// 一次「拉模型列表 + 逐模型探测」的结果快照
+    private struct ConfigCapabilitySummary {
+        var models: [String]
+        var reports: [String: ModelCapabilityReport]
+        var error: String?
+        var isProbing: Bool
+    }
+    private let hintLabel = NSTextField(labelWithString: "不配置时默认使用内置 Ollama")
     private let statusLabel = NSTextField(labelWithString: "")
     private let useButton = NSButton(title: "设为当前", target: nil, action: nil)
 
@@ -91,6 +114,8 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         // 打开窗口只显示左侧 API 列表，点选列表项后右侧详情才出现
         selectedID = nil
         loadConfigs(selectFirst: false)
+        // 打开设置即后台探测全部已保存模型，列表里直接标出图片/文件能力
+        probeAllConfigsInBackground()
     }
 
     // MARK: - UI 构建
@@ -124,13 +149,15 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
 
         let addButton = NSButton(title: "+", target: self, action: #selector(addConfig))
         addButton.frame = NSRect(x: 16, y: 28, width: 40, height: 30)
+        addButton.toolTip = "新增一个服务配置"
         content.addSubview(addButton)
 
         let removeButton = NSButton(title: "−", target: self, action: #selector(removeConfig))
         removeButton.frame = NSRect(x: 62, y: 28, width: 40, height: 30)
+        removeButton.toolTip = "删除当前选中的服务配置"
         content.addSubview(removeButton)
 
-        let hint = NSTextField(labelWithString: "不配置时默认使用内置 Ollama")
+        let hint = hintLabel
         hint.frame = NSRect(x: 112, y: 34, width: 300, height: 20)
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
@@ -163,7 +190,10 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
 
         addLabel("协议", at: y)
         protocolPopup.frame = NSRect(x: formX + labelW + 8, y: y, width: 200, height: 23)
+        protocolPopup.toolTip = "选择接口协议：OpenAI 兼容或 Ollama"
         protocolPopup.addItems(withTitles: ProviderProtocol.allCases.map(\.displayName))
+        protocolPopup.target = self
+        protocolPopup.action = #selector(capabilityInputChanged)
         detailContainer.addSubview(protocolPopup); y -= rowH
 
         addLabel("接口地址", at: y)
@@ -219,28 +249,49 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         timeoutField.stringValue = "60"
         addField(timeoutField, at: y, width: 80); y -= rowH
 
+        // 模型/地址/协议变了，旧的探测结论立即失效
+        urlField.delegate = self
+        modelField.delegate = self
+
         enabledCheck.frame = NSRect(x: formX + labelW + 8, y: y + 3, width: fieldW, height: 20)
         enabledCheck.font = .systemFont(ofSize: 12)
+        enabledCheck.toolTip = "关闭后此配置不出现在模型下拉框，也不会被能力探测"
         enabledCheck.state = .on
         detailContainer.addSubview(enabledCheck); y -= (rowH + 6)
 
-        // 图片 / 文件能力分开：有的模型支持图片但不支持文件附件
-        imagesCheck.frame = NSRect(x: formX + labelW + 8, y: y + 3, width: 130, height: 20)
-        imagesCheck.font = .systemFont(ofSize: 12)
-        imagesCheck.toolTip = "多模态视觉模型：可粘贴/拖入图片"
-        imagesCheck.state = .off
-        detailContainer.addSubview(imagesCheck)
+        // 子模型能力：一个服务可能带多个模型，能力按模型分别探测和勾选
+        addLabel("附件能力", at: y)
+        capabilityRowY = y
+        capabilityButton.frame = NSRect(x: fieldX, y: y - 1, width: 88, height: 24)
+        capabilityButton.bezelStyle = .rounded
+        capabilityButton.font = .systemFont(ofSize: 12)
+        capabilityButton.target = self
+        capabilityButton.action = #selector(probeAllCapabilities)
+        capabilityButton.toolTip = "拉取该服务的全部模型，逐个探测图片/文件能力"
+        detailContainer.addSubview(capabilityButton)
 
-        filesCheck.frame = NSRect(x: formX + labelW + 146, y: y + 3, width: 180, height: 20)
-        filesCheck.font = .systemFont(ofSize: 12)
-        filesCheck.toolTip = "支持文档类附件（PDF/文本/代码等）"
-        filesCheck.state = .off
-        detailContainer.addSubview(filesCheck); y -= (rowH + 6)
+        manageButton.frame = NSRect(x: fieldX + 96, y: y - 1, width: 116, height: 24)
+        manageButton.bezelStyle = .rounded
+        manageButton.font = .systemFont(ofSize: 12)
+        manageButton.target = self
+        manageButton.action = #selector(manageSubModels)
+        manageButton.toolTip = "逐个模型查看探测结果，并选择是否允许图片/文件"
+        detailContainer.addSubview(manageButton)
+
+        capabilityStatusLabel.frame = NSRect(x: fieldX + 220, y: y + 5,
+                                             width: content.bounds.width - (fieldX + 220) - 24,
+                                             height: 18)
+        capabilityStatusLabel.font = .systemFont(ofSize: 11)
+        capabilityStatusLabel.textColor = .secondaryLabelColor
+        capabilityStatusLabel.lineBreakMode = .byTruncatingTail
+        detailContainer.addSubview(capabilityStatusLabel)
+        y -= (rowH + 6)
 
         // 按钮行
         let saveButton = NSButton(title: "保存", target: self, action: #selector(saveConfig))
         saveButton.frame = NSRect(x: formX + labelW + 8, y: y, width: 80, height: 28)
         saveButton.bezelStyle = .rounded
+        saveButton.toolTip = "保存当前服务配置（含 API Key 与能力偏好）"
         // 主按钮用主色强调（与聊天窗发送键、悬浮球精灵同色系亮紫）
         saveButton.bezelColor = NSColor(red: 0.627, green: 0.361, blue: 0.941, alpha: 1)
         saveButton.attributedTitle = NSAttributedString(
@@ -252,10 +303,12 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         let testButton = NSButton(title: "测试连接", target: self, action: #selector(testConnection))
         testButton.frame = NSRect(x: formX + labelW + 96, y: y, width: 90, height: 28)
         testButton.bezelStyle = .rounded
+        testButton.toolTip = "用当前地址和密钥测试能否拉到模型列表"
         detailContainer.addSubview(testButton)
 
         useButton.frame = NSRect(x: formX + labelW + 194, y: y, width: 90, height: 28)
         useButton.bezelStyle = .rounded
+        useButton.toolTip = "把此配置设为聊天窗当前使用的服务"
         useButton.target = self
         useButton.action = #selector(useAsCurrent)
         detailContainer.addSubview(useButton)
@@ -263,6 +316,7 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         let clearActiveButton = NSButton(title: "恢复默认", target: self, action: #selector(clearActive))
         clearActiveButton.frame = NSRect(x: formX + labelW + 292, y: y, width: 90, height: 28)
         clearActiveButton.bezelStyle = .rounded
+        clearActiveButton.toolTip = "清除当前服务，恢复默认内置 Ollama"
         detailContainer.addSubview(clearActiveButton)
 
         statusLabel.frame = NSRect(x: formX, y: y - 34,
@@ -314,8 +368,15 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         contextLengthField.stringValue = String(config.contextLength)
         timeoutField.stringValue = String(Int(config.timeout))
         enabledCheck.state = config.enabled ? .on : .off
-        imagesCheck.state = config.supportsImages ? .on : .off
-        filesCheck.state = config.supportsFiles ? .on : .off
+        // 表单以“按子模型的偏好”为准：已有记录优先，没有记录回落到配置级开关
+        let defaultModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        formCapabilityPrefs = config.modelCapabilityPrefs
+        if !defaultModel.isEmpty {
+            formCapabilityPrefs[defaultModel] = config.capabilityPrefs(for: defaultModel)
+        }
+        renderCapabilityStatus()
+        // 窗口打开时已在后台探测；没有摘要的（例如刚开始探测前就点进来）补一次
+        ensureCapabilitySummary(for: config)
 
         useButton.title = store.activeID == id ? "✓ 当前使用" : "设为当前"
         setStatus(savedKey != nil ? "已保存 API Key" : "未保存 API Key", warning: false)
@@ -334,8 +395,12 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         contextLengthField.stringValue = "8192"
         timeoutField.stringValue = "60"
         enabledCheck.state = .on
-        imagesCheck.state = .off
-        filesCheck.state = .off
+        // 丢弃上一个未保存草稿的探测结果，避免残留在字典里
+        capabilitySummaries[draftID] = nil
+        capabilityProbeTokens[draftID] = nil
+        draftID = UUID()
+        formCapabilityPrefs = [:]
+        renderCapabilityStatus()
         keyField.placeholderString = "填写新配置的 API Key"
         currentSavedKey = nil
         savedKeyRevealed = false
@@ -357,6 +422,347 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
             keyStateLabel.stringValue = "已保存：\(key.prefix(6))…\(key.suffix(4))（点 👁 查看完整）"
             keyStateLabel.textColor = .secondaryLabelColor
         }
+    }
+
+    // MARK: - 子模型能力探测
+
+    /// 表单当前对应的配置 id：已选配置用其 id，新建配置用稳定草稿 id
+    private var currentFormID: UUID { selectedID ?? draftID }
+
+    /// 对指定配置发起探测：先拉取该服务的全部子模型，再逐个探测（最多 3 个并发）。
+    /// force=true 时忽略 30 分钟缓存重新请求；协议/地址/模型变化后由令牌丢弃旧结果。
+    private func startCapabilityProbe(for config: ProviderConfig,
+                                      apiKey: String?,
+                                      force: Bool,
+                                      refetchModels: Bool = true) {
+        let token = UUID()
+        capabilityProbeTokens[config.id] = token
+
+        var summary = capabilitySummaries[config.id]
+            ?? ConfigCapabilitySummary(models: [], reports: [:], error: nil, isProbing: false)
+        summary.isProbing = true
+        capabilitySummaries[config.id] = summary
+        if currentFormID == config.id { renderCapabilityStatus() }
+        tableView.reloadData()
+
+        let typedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKey: String? = (typedKey?.isEmpty == false)
+            ? typedKey
+            : keychain.get(for: config.keychainAccount)
+
+        Task { [weak self] in
+            guard let self else { return }
+
+            var models = summary.models
+            var listError: String?
+            if models.isEmpty || refetchModels {
+                if let list = await self.router.modelList(for: config, apiKey: effectiveKey),
+                   !list.isEmpty {
+                    models = list
+                } else {
+                    listError = "模型列表获取失败，只探测了默认模型"
+                }
+            }
+
+            // 默认模型永远排第一，去重保序
+            var ordered: [String] = []
+            var seen = Set<String>()
+            for raw in [config.model] + models {
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, seen.insert(name).inserted else { continue }
+                ordered.append(name)
+            }
+
+            // 模型列表一拿到就先写入摘要：探针还在跑时，用户也能打开子模型面板查看进度
+            await MainActor.run {
+                guard self.capabilityProbeTokens[config.id] == token else { return }
+                var current = self.capabilitySummaries[config.id]
+                    ?? ConfigCapabilitySummary(models: [], reports: [:],
+                                               error: nil, isProbing: true)
+                current.models = ordered
+                current.error = listError
+                current.isProbing = true
+                self.capabilitySummaries[config.id] = current
+                if self.currentFormID == config.id { self.renderCapabilityStatus() }
+                self.tableView.reloadData()
+            }
+
+            var reports: [String: ModelCapabilityReport] = [:]
+            await withTaskGroup(of: (String, ModelCapabilityReport).self) { group in
+                let limit = 3
+                var next = 0
+                while next < min(limit, ordered.count) {
+                    let model = ordered[next]
+                    next += 1
+                    group.addTask {
+                        (model, await ModelCapabilityProbe.shared.probe(
+                            protocolType: config.protocolType,
+                            baseURL: config.baseURL,
+                            model: model,
+                            apiKey: effectiveKey,
+                            timeout: config.timeout,
+                            force: force))
+                    }
+                }
+                for await (model, report) in group {
+                    reports[model] = report
+                    if next < ordered.count {
+                        let nextModel = ordered[next]
+                        next += 1
+                        group.addTask {
+                            (nextModel, await ModelCapabilityProbe.shared.probe(
+                                protocolType: config.protocolType,
+                                baseURL: config.baseURL,
+                                model: nextModel,
+                                apiKey: effectiveKey,
+                                timeout: config.timeout,
+                                force: force))
+                        }
+                    }
+                }
+            }
+
+            await MainActor.run {
+                // 输入变了 / 重新发起探测：旧结果直接丢弃，但仍要恢复提示文案
+                guard self.capabilityProbeTokens[config.id] == token else {
+                    self.restoreHintIfAllProbesFinished()
+                    return
+                }
+                self.capabilityProbeTokens[config.id] = nil
+                self.capabilitySummaries[config.id] = ConfigCapabilitySummary(
+                    models: ordered, reports: reports, error: listError, isProbing: false)
+                if self.currentFormID == config.id {
+                    // 新出现的子模型用配置级开关兜底，避免被当成“未开启”
+                    for model in ordered where self.formCapabilityPrefs[model] == nil {
+                        self.formCapabilityPrefs[model] = config.capabilityPrefs(for: model)
+                    }
+                    self.renderCapabilityStatus()
+                }
+                self.tableView.reloadData()
+                self.restoreHintIfAllProbesFinished()
+            }
+        }
+    }
+
+    /// 选中配置时如果没有摘要就补探测；已有摘要（含在途）直接复用
+    private func ensureCapabilitySummary(for config: ProviderConfig) {
+        if capabilitySummaries[config.id] != nil { return }
+        startCapabilityProbe(for: config, apiKey: nil, force: false)
+    }
+
+    /// 表单上的「探测全部」：用当前输入（含刚输入的 Key）强制重探全部子模型
+    @objc private func probeAllCapabilities() {
+        guard let config = configFromForm() else { return }
+        let typed = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        startCapabilityProbe(for: config, apiKey: typed.isEmpty ? nil : typed,
+                             force: true, refetchModels: true)
+        setStatus("正在探测「\(config.name)」的子模型能力…", warning: false)
+    }
+
+    /// 打开子模型能力面板：逐模型展示探测结果，只有支持项能勾选
+    @objc private func manageSubModels() {
+        guard let config = configFromForm() else { return }
+        let typed = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = typed.isEmpty ? keychain.get(for: config.keychainAccount) : typed
+
+        // 模型列表还没拿到就打开面板，只能看到默认模型；等列表回来再打开
+        if let summary = capabilitySummaries[config.id],
+           summary.isProbing, summary.models.isEmpty {
+            setStatus("正在获取子模型列表，请稍后点「子模型能力…」", warning: false)
+            return
+        }
+        if capabilitySummaries[config.id] == nil {
+            startCapabilityProbe(for: config, apiKey: key, force: false, refetchModels: true)
+            setStatus("正在获取子模型列表，请稍后点「子模型能力…」", warning: false)
+            return
+        }
+
+        let summary = capabilitySummaries[config.id]
+        let models = (summary?.models.isEmpty == false) ? (summary?.models ?? []) : [config.model]
+        let reports = summary?.reports ?? [:]
+
+        var prefs = formCapabilityPrefs
+        for model in models where prefs[model] == nil {
+            prefs[model] = config.capabilityPrefs(for: model)
+        }
+
+        let sheet = ModelCapabilitySheetController(
+            config: config,
+            models: models,
+            reports: reports,
+            prefs: prefs,
+            apiKey: key,
+            onReport: { [weak self] model, report in
+                self?.recordCapabilityReport(report, for: config, model: model)
+            },
+            onCommit: { [weak self] updated in
+                guard let self else { return }
+                self.formCapabilityPrefs.merge(updated) { _, new in new }
+                self.modelSheet = nil
+                self.renderCapabilityStatus()
+                self.setStatus("子模型能力已更新，点「保存」写入配置", warning: false)
+            })
+        modelSheet = sheet
+        guard let window else { return }
+        sheet.present(asSheetFor: window)
+    }
+
+    /// 子模型面板探测完一个模型：写入摘要并刷新列表徽标
+    private func recordCapabilityReport(_ report: ModelCapabilityReport,
+                                        for config: ProviderConfig,
+                                        model: String) {
+        var summary = capabilitySummaries[config.id]
+            ?? ConfigCapabilitySummary(models: [], reports: [:], error: nil, isProbing: false)
+        if !summary.models.contains(model) { summary.models.append(model) }
+        summary.reports[model] = report
+        capabilitySummaries[config.id] = summary
+        tableView.reloadData()
+        if currentFormID == config.id { renderCapabilityStatus() }
+    }
+
+    /// 能力行状态文案：只描述当前表单选中的模型，并带子模型总数
+    private func renderCapabilityStatus() {
+        let id = currentFormID
+        let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let protocolType: ProviderProtocol = protocolPopup.indexOfSelectedItem == 0
+            ? .ollama : .openAICompatible
+        let summary = capabilitySummaries[id]
+
+        let probing = summary?.isProbing == true
+        let hasEndpoint = !url.isEmpty && !model.isEmpty
+        capabilityButton.isEnabled = !probing && hasEndpoint
+        capabilityButton.title = probing ? "探测中…" : "探测全部"
+        // 模型列表拿到后，即使探测还在进行也允许打开面板查看逐模型进度
+        manageButton.isEnabled = hasEndpoint
+            && !(probing && (summary?.models.isEmpty ?? true))
+
+        guard hasEndpoint else {
+            capabilityStatusLabel.stringValue = "填写地址和模型后可探测"
+            capabilityStatusLabel.textColor = .secondaryLabelColor
+            return
+        }
+        if probing {
+            let count = summary?.models.count ?? 0
+            capabilityStatusLabel.stringValue = count > 0
+                ? "正在探测 \(count) 个子模型…"
+                : "正在获取子模型列表…"
+            capabilityStatusLabel.textColor = .secondaryLabelColor
+            return
+        }
+
+        let report = summary?.reports[model]
+            ?? ModelCapabilityProbe.shared.cachedReport(protocolType: protocolType,
+                                                        baseURL: url,
+                                                        model: model)
+        if let report {
+            var parts: [String] = []
+            if report.images == .supported { parts.append("图片 ✓") }
+            if report.files == .supported { parts.append("文件 ✓") }
+            if report.images == .unknown { parts.append("图片未确认") }
+            if report.files == .unknown { parts.append("文件未确认") }
+            if parts.isEmpty { parts.append("无图片/文件能力") }
+            let total = summary?.models.count ?? 1
+            capabilityStatusLabel.stringValue =
+                parts.joined(separator: " · ") + (total > 1 ? " · 共 \(total) 个子模型" : "")
+            capabilityStatusLabel.textColor =
+                (report.images == .unknown || report.files == .unknown)
+                ? .systemOrange : .secondaryLabelColor
+            return
+        }
+        if let error = summary?.error {
+            capabilityStatusLabel.stringValue = error
+        } else {
+            capabilityStatusLabel.stringValue = "尚未探测，点「探测全部」"
+        }
+        capabilityStatusLabel.textColor = .secondaryLabelColor
+    }
+
+    /// 协议 / 地址 / 模型变化后旧结论失效，必须重新探测才能选择
+    @objc private func capabilityInputChanged() {
+        invalidateCapability()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField,
+              field === urlField || field === modelField else { return }
+        invalidateCapability()
+    }
+
+    private func invalidateCapability() {
+        // 输入变了：丢弃该配置的旧摘要，避免把上一个地址/模型的结论显示出来
+        let id = currentFormID
+        capabilityProbeTokens[id] = nil
+        capabilitySummaries[id] = nil
+        renderCapabilityStatus()
+        tableView.reloadData()
+    }
+
+    /// 打开设置时后台探测全部配置的子模型，列表右侧直接标出图片/文件能力
+    private func probeAllConfigsInBackground() {
+        let snapshot = configs
+        guard !snapshot.isEmpty else {
+            hintLabel.stringValue = "不配置时默认使用内置 Ollama"
+            return
+        }
+        hintLabel.stringValue = "正在探测 \(snapshot.count) 个服务的子模型能力…"
+        let keys = Dictionary(uniqueKeysWithValues: snapshot.map {
+            ($0.id, keychain.get(for: $0.keychainAccount))
+        })
+        for config in snapshot {
+            startCapabilityProbe(for: config,
+                                 apiKey: keys[config.id] ?? nil,
+                                 force: false,
+                                 refetchModels: true)
+        }
+    }
+
+    /// 全部配置都不再探测时恢复左侧提示
+    private func restoreHintIfAllProbesFinished() {
+        let stillProbing = configs.contains {
+            capabilitySummaries[$0.id]?.isProbing == true
+                || capabilityProbeTokens[$0.id] != nil
+        }
+        if !stillProbing {
+            hintLabel.stringValue = "不配置时默认使用内置 Ollama"
+        }
+    }
+
+    /// 保存前合并：表单里的按模型偏好 + 所有已知子模型的探测结论。
+    /// 探测明确不支持的项强制关闭；支持/未确认保留用户选择。
+    private func mergedCapabilityPrefs(for config: ProviderConfig) -> [String: ModelCapabilityPrefs] {
+        var merged = config.modelCapabilityPrefs
+        let old = configs.first(where: { $0.id == config.id })
+
+        func basePrefs(_ model: String) -> ModelCapabilityPrefs {
+            if let prefs = merged[model] { return prefs }
+            if let prefs = old?.modelCapabilityPrefs[model] { return prefs }
+            return ModelCapabilityPrefs(supportsImages: old?.supportsImages ?? false,
+                                        supportsFiles: old?.supportsFiles ?? false)
+        }
+
+        var models = Set(merged.keys)
+        models.insert(config.model)
+        if let summary = capabilitySummaries[config.id] {
+            models.formUnion(summary.models)
+        }
+
+        for model in models {
+            var prefs = basePrefs(model)
+            // 摘要优先；摘要失效（例如刚改过模型名）时用全局缓存兜底，
+            // 保证明确不支持的能力不会因为旧勾选又被写回配置
+            let report = capabilitySummaries[config.id]?.reports[model]
+                ?? ModelCapabilityProbe.shared.cachedReport(
+                    protocolType: config.protocolType,
+                    baseURL: config.baseURL,
+                    model: model)
+            if let report {
+                if report.images == .unsupported { prefs.supportsImages = false }
+                if report.files == .unsupported { prefs.supportsFiles = false }
+            }
+            merged[model] = prefs
+        }
+        return merged
     }
 
     // MARK: - 详情面板显隐与切换过渡
@@ -439,6 +845,21 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
 
     // MARK: - NSTableView
 
+    /// 列表徽标用：该配置的子模型列表 + 已探测到的结论（摘要优先，其次查缓存）
+    private func knownModelsAndReports(for config: ProviderConfig)
+        -> (models: [String], reports: [ModelCapabilityReport]) {
+        let summary = capabilitySummaries[config.id]
+        var models = summary?.models ?? []
+        if !models.contains(config.model) { models.insert(config.model, at: 0) }
+        let reports = models.compactMap { model in
+            summary?.reports[model]
+                ?? ModelCapabilityProbe.shared.cachedReport(protocolType: config.protocolType,
+                                                            baseURL: config.baseURL,
+                                                            model: model)
+        }
+        return (models, reports)
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { configs.count }
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
@@ -488,6 +909,38 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
             ])
             rightAnchor = check.leadingAnchor
             rightConst = -4
+        }
+
+        // 能力徽标：按该服务下所有子模型的探测结果统计（图片 → 文件 → 钥匙 → 对勾）
+        let known = knownModelsAndReports(for: config)
+        let imageCount = known.reports.filter { $0.images == .supported }.count
+        let fileCount = known.reports.filter { $0.files == .supported }.count
+        let probedCount = known.reports.count
+        func addCapabilityBadge(symbol: String, tip: String, color: NSColor) {
+            let icon = NSImageView(image: NSImage(systemSymbolName: symbol,
+                                                   accessibilityDescription: tip)!)
+            icon.contentTintColor = color
+            icon.toolTip = tip
+            cell.addSubview(icon)
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                icon.trailingAnchor.constraint(equalTo: rightAnchor, constant: rightConst),
+                icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 13),
+                icon.heightAnchor.constraint(equalToConstant: 13)
+            ])
+            rightAnchor = icon.leadingAnchor
+            rightConst = -4
+        }
+        if fileCount > 0 {
+            addCapabilityBadge(symbol: "doc.text.fill",
+                               tip: "已检测：\(fileCount)/\(probedCount) 个子模型支持文件",
+                               color: .systemBlue)
+        }
+        if imageCount > 0 {
+            addCapabilityBadge(symbol: "photo.fill",
+                               tip: "已检测：\(imageCount)/\(probedCount) 个子模型支持图片",
+                               color: .systemGreen)
         }
 
         NSLayoutConstraint.activate([
@@ -542,7 +995,10 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
             keyDeleteError = error.localizedDescription
         }
         if store.activeID == id { store.activeID = nil }
+        capabilitySummaries[id] = nil
+        capabilityProbeTokens[id] = nil
         selectedID = nil
+        formCapabilityPrefs = [:]
         loadConfigs(animate: true)
         notifyProviderChanged()
         if !saved {
@@ -556,21 +1012,29 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
 
     /// 从表单构造配置；返回 nil 表示表单有错误（已显示提示）
     private func configFromForm() -> ProviderConfig? {
-        let id = selectedID ?? UUID()
+        // 新建配置用稳定草稿 id，保证「探测 → 保存」落在同一个配置上
+        let id = selectedID ?? draftID
+        let modelName = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefs = formCapabilityPrefs[modelName]
+            ?? configs.first(where: { $0.id == id })?.capabilityPrefs(for: modelName)
+            ?? ModelCapabilityPrefs()
+        var prefsMap = formCapabilityPrefs
+        if !modelName.isEmpty { prefsMap[modelName] = prefs }
         let config = ProviderConfig(
             id: id,
             name: nameField.stringValue,
             protocolType: protocolPopup.indexOfSelectedItem == 0 ? .ollama : .openAICompatible,
             baseURL: urlField.stringValue,
-            model: modelField.stringValue,
+            model: modelName,
             temperature: Double(tempField.stringValue) ?? 0.7,
             topP: Double(topPField.stringValue) ?? 1.0,
             maxTokens: Int(maxTokensField.stringValue) ?? 2048,
             contextLength: Int(contextLengthField.stringValue) ?? 8192,
             timeout: TimeInterval(timeoutField.stringValue) ?? 60,
             enabled: enabledCheck.state == .on,
-            supportsImages: imagesCheck.state == .on,
-            supportsFiles: filesCheck.state == .on
+            supportsImages: prefs.supportsImages,
+            supportsFiles: prefs.supportsFiles,
+            modelCapabilityPrefs: prefsMap
         )
         do {
             try ConfigValidator.validate(config)
@@ -582,7 +1046,7 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
     }
 
     @objc private func saveConfig() {
-        guard let config = configFromForm() else { return }
+        guard var config = configFromForm() else { return }
         // 数值字段非法时给出提示而非悄悄用默认值
         if Double(tempField.stringValue) == nil || Double(topPField.stringValue) == nil ||
            Int(maxTokensField.stringValue) == nil || Int(contextLengthField.stringValue) == nil ||
@@ -590,6 +1054,17 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
             setStatus("参数必须是合法数字", warning: true)
             return
         }
+
+        // 保存前合并探测结论：明确不支持的能力一律关闭（按子模型）
+        let merged = mergedCapabilityPrefs(for: config)
+        config.modelCapabilityPrefs = merged
+        if let defaultPrefs = merged[config.model] {
+            config.supportsImages = defaultPrefs.supportsImages
+            config.supportsFiles = defaultPrefs.supportsFiles
+        }
+        // 表单同步为最终值：否则界面仍显示合并前被强制关闭的勾选，下一次保存又会带回来
+        formCapabilityPrefs = merged
+        renderCapabilityStatus()
 
         var updated = configs
         if let index = updated.firstIndex(where: { $0.id == config.id }) {
@@ -612,6 +1087,10 @@ final class ModelConfigWindowController: NSWindowController, NSTableViewDataSour
         if !newKey.isEmpty {
             do {
                 try keychain.set(newKey, for: config.keychainAccount)
+                // 密钥变了，旧探测结论（可能是 401 导致的 unknown）不能再复用
+                ModelCapabilityProbe.shared.clearCache()
+                capabilitySummaries[config.id] = nil
+                capabilityProbeTokens[config.id] = nil
             } catch {
                 setStatus("配置已保存，但 API Key 保存失败：\(error.localizedDescription)", warning: true)
                 selectedID = config.id
